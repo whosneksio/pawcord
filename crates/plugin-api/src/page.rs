@@ -82,10 +82,12 @@ pub enum Action {
     SafeMode,
     /// Opens the user's own colours, see [`crate::css`].
     OpenQuickCss,
+    /// Has the plugin MessageLogger forget everything, see [`crate::Plugin::clear`].
+    ClearMessages,
 }
 
 impl Action {
-    pub const ALL: [(Self, &'static str); 9] = [
+    pub const ALL: [(Self, &'static str); 10] = [
         (Self::Restart, "restart"),
         (Self::OpenConfig, "open-config"),
         (Self::OpenPlugins, "open-plugins"),
@@ -95,6 +97,7 @@ impl Action {
         (Self::ResumeNormal, "resume-normal"),
         (Self::SafeMode, "safe-mode"),
         (Self::OpenQuickCss, "open-quick-css"),
+        (Self::ClearMessages, "clear-messages"),
     ];
 
     fn word(self) -> &'static str {

@@ -17,6 +17,7 @@ use pawcord_launcher::process::{
 };
 use pawcord_launcher::safe_mode::{News, POLL, Pulse, Watchdog};
 use pawcord_launcher::{config, console, dev, install, page, store};
+use pawcord_plugin_api::Plugin;
 use pawcord_plugin_api::bridge::{Mode, Settings};
 use pawcord_plugin_api::catalog::PLUGINS;
 use pawcord_plugin_api::native::{NativeReport, NativeStatus};
@@ -195,6 +196,7 @@ async fn run(options: Options) -> Result<()> {
     let states: Vec<_> = plugins.iter().map(|(p, on)| (p.name(), *on)).collect();
     let names: Vec<_> = states.iter().filter(|(_, on)| *on).map(|s| s.0).collect();
     let mut plugins: Vec<_> = plugins.into_iter().map(|(plugin, _)| plugin).collect();
+    let built_in = plugins.clone();
     if let Some(folder) = options.record {
         // Behind the built-in ones, where the user's plugins are.
         let folder = std::path::absolute(folder)?;
@@ -275,7 +277,7 @@ async fn run(options: Options) -> Result<()> {
     let (restart, restarts) = mpsc::channel(1);
     let folder = client.settings.state.clone();
     let window = Window { switches, colours };
-    tokio::spawn(serve_page(folder, user_plugins, restart, window));
+    tokio::spawn(serve_page(folder, user_plugins, built_in, restart, window));
     let watch = watch(started, client, restarts, options.pid.is_none());
     tokio::select! {
         result = watch => result?,
@@ -482,6 +484,7 @@ impl Window {
 async fn serve_page(
     folder: PathBuf,
     plugins: Arc<UserPlugins>,
+    built_in: Vec<Arc<dyn Plugin>>,
     restart: mpsc::Sender<Action>,
     window: Window,
 ) {
@@ -503,6 +506,17 @@ async fn serve_page(
             ) {
                 // Full means that one is on its way.
                 let _ = restart.try_send(action);
+            } else if let Some(cleared) = page::clear(action, &built_in) {
+                let toast = cleared.unwrap_or_else(|error| {
+                    tracing::warn!(?action, "{error:#}");
+                    Toast::new(
+                        Level::Error,
+                        "The history could not be cleared from the disk",
+                    )
+                });
+                if let Err(error) = toast.send(&folder) {
+                    tracing::debug!(%error, "no toast about it");
+                }
             } else if let Err(error) = page::act(action, &folder) {
                 tracing::warn!(?action, "a button of the page did not work: {error:#}");
             }

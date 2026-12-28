@@ -28,7 +28,7 @@ Phoenix is still suspended. Order matters: `tls`, `net`, `respawn`, `theme::appl
   120 s background search fills the cache for the next start. `complete` in it means that the search looked
   everywhere, so what is missing is not searched for again.
 - In Safe Mode, only the features of `in_safe_mode` go in, but the search is for all. In `Mode::Bare`, nothing does.
-- `prepare` of `page`, `sidebar`, `toasts`, `quick` and `editor` must run before `plan.install`.
+- `prepare` of `page`, `sidebar`, `toasts`, `quick`, `editor` and `editor::dialog` must run before `plan.install`.
 - Detours are `extern "C-unwind"`. Own logic runs in `HookGuard::run`, which turns a hook off after its first panic;
   the original and all other Phoenix functions are called outside it.
 
@@ -46,6 +46,7 @@ All struct offsets, message ids and hashes are for this build. After an update, 
 | toasts | `toasts.rs` | 7: hook `app_flush`; `toast_new`, `toast_show`, `app_defer`, `toast_allocate` are called; `window_procedure`, `window_own_messages` are optional and vouch for `NUMBER` |
 | quick css | `quick.rs` | 8, only called: `quick_table`, `quick_theme`, `quick_derive`, `quick_drop_derived`, `quick_set_theme`, `quick_tell_parts`, `quick_tell_windows`, `quick_redraw`. Needs toasts |
 | quick css editor | `editor.rs` | 16, only called: `editor_*`. Needs the page and quick css |
+| plugin settings in a window | `editor/dialog.rs` | 2, only called: `dialog_tree`, `dialog_mount`. Needs the editor |
 
 Small `ui_*` functions have identical copies, so most are found by call site in `phoenix_page_render` (`CalledBy`).
 
@@ -62,12 +63,17 @@ Small `ui_*` functions have identical copies, so most are found by call site in 
 - A click sends one byte. Phoenix has the low numbers, ours start at `FIRST` (0x40): 192 at most, given out anew for
   each drawing and looked up in `Shown::acts`.
 - Texts must live as long as the process (`keep`). Memory that Phoenix frees must come from `page::allocate`.
-- Settings of a user plugin are a view inside the Plugins tab (`View::plugin`). `knobs.rs` works out the value after
+- A plugin with something to set has a gear before its switch (`plugin_row`). It opens a modal (`editor/dialog.rs`) with
+  `Content::of_plugin`. With more than `FIT` settings, or without the modal as in Safe Mode, they are a view inside the
+  Plugins tab (`View::plugin`). Page and modal have their own `View` and list of acts, see `Place` in `page.rs`.
+- Elements of the page (`Node`) are not those that a modal's list takes (`Element`): never mix them. `dialog_tree` and
+  `dialog_mount` turn one into the other, and pass the clicks on as the same bytes.
+- `knobs.rs` works out the value after
   a click, starting from `config.toml`, not from `page-state.json`, which is up to a second behind.
 - `ui_note` takes any colour: colour 10, with the value 0xRRGGBBAA.
 - `find_style` reads the function for an element's style out of `ui_gap`; its offsets are in `mod style`. With it, `Parts::banner` draws the
   head of the General page from plain boxes, and `Parts::grid` gives buttons the same width. Without it, both are plainer.
-- `Button::icon` is one of Phoenix's icon numbers. There is no table of names: take one from a button of Phoenix's.
+- `Button::icon` is one of Phoenix's icon numbers. Take one from a button of Phoenix's; the gear is 0x22a.
 - After the banner, the General page has a status: `Tone` gives notes and squares their colour. Red is for what does not work,
   yellow for a restart that is needed and Safe Mode. Its restart button takes two clicks (`Act::AskRestart`).
 - `switches.rs` flips lines of `config.toml`; other buttons send an `Action` to the launcher through `page-requests.txt`.

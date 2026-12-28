@@ -10,6 +10,8 @@
 //! The offsets are those of Phoenix 2.0.102170; fingerprints and shapes keep this away from other code. As in
 //! [`crate::page`], Phoenix's functions must not be called inside a [`HookGuard`].
 
+pub mod dialog;
+
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};

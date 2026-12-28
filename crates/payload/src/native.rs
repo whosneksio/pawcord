@@ -34,6 +34,7 @@ fn plan() -> ResolutionPlan {
     targets.extend(crate::toasts::targets());
     targets.extend(crate::quick::targets());
     targets.extend(crate::editor::targets());
+    targets.extend(crate::editor::dialog::targets());
     ResolutionPlan::new(targets).with_shapes(SHAPES)
 }
 
@@ -93,6 +94,7 @@ pub fn start(
         crate::toasts::prepare(image, &resolved);
         crate::quick::prepare(image, &resolved);
         crate::editor::prepare(image, &resolved);
+        crate::editor::dialog::prepare(image, &resolved);
     }
     // SAFETY: just resolved in this image, and `plan` pairs each target with a detour made for it.
     let report = unsafe { plan.install(image, &resolved) };
@@ -132,6 +134,9 @@ pub fn start(
             crate::quick::turn_on(folder);
             if is_on(crate::page::FEATURE) && is_on(crate::editor::FEATURE) {
                 crate::editor::turn_on();
+                if is_on(crate::editor::dialog::FEATURE) {
+                    crate::editor::dialog::turn_on();
+                }
             }
         }
     }
@@ -226,7 +231,8 @@ mod tests {
             .chain(crate::sidebar::targets())
             .chain(crate::toasts::targets())
             .chain(crate::quick::targets())
-            .chain(crate::editor::targets());
+            .chain(crate::editor::targets())
+            .chain(crate::editor::dialog::targets());
         let lost: Vec<_> = all
             .map(|t| t.id)
             .filter(|id| !found.contains_key(id))

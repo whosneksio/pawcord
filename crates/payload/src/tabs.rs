@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-use pawcord_plugin_api::catalog::PLUGINS;
+use pawcord_plugin_api::catalog::{Clear, PLUGINS};
 use pawcord_plugin_api::page::{Action, SettingInfo, UserPluginInfo};
 use pawcord_plugin_api::setting::{Kind, colour};
 use pawcord_plugin_api::theme::{Preset, Theme};
@@ -30,6 +30,15 @@ impl Tab {
         (Self::Themes, "Themes", 0x1b5),
         (Self::Backup, "Backup & Diagnostics", 0x177),
     ];
+}
+
+/// A plugin whose settings are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subject {
+    /// Its place in [`PLUGINS`].
+    BuiltIn(usize),
+    /// The id of a user plugin.
+    Mine(&'static str),
 }
 
 /// Which plugins the page shows.
@@ -60,14 +69,16 @@ pub enum Act {
     AskReset,
     /// The first of two clicks, as [`Self::AskReset`].
     AskRestart,
-    /// Shows the settings of a user plugin, or the list again.
-    Configure(Option<&'static str>),
+    /// Shows the settings of a plugin, or the list again.
+    Configure(Option<Subject>),
     Turn(Place, Turn),
     /// Opens `config.toml` with this value in it.
     Edit(Place),
     /// The first of two clicks, as [`Self::AskReset`].
     AskDefaults,
     Defaults(&'static str),
+    /// The first of two clicks, as [`Self::AskReset`].
+    AskClear,
     TestToast,
     /// Opens the editor for Quick CSS.
     EditCss,
@@ -79,8 +90,8 @@ pub struct View {
     /// `None` for Phoenix's own page, on accounts that have it.
     pub tab: Option<Tab>,
     pub filter: Filter,
-    /// The user plugin whose settings are open.
-    pub plugin: Option<&'static str>,
+    /// The plugin whose settings are open.
+    pub plugin: Option<Subject>,
     pub asked: bool,
 }
 
@@ -149,6 +160,12 @@ pub enum End {
     Text(&'static str),
     /// A square in this colour, as 0xRRGGBB.
     Swatch(u32),
+    /// Without a text of its own. `name` is for screen readers.
+    Switch {
+        name: &'static str,
+        on: bool,
+        message: u8,
+    },
 }
 
 #[derive(Debug)]
@@ -206,6 +223,12 @@ pub struct Content {
     pub acts: Vec<Act>,
 }
 
+/// Phoenix's "Settings", a gear.
+const GEAR: u16 = 0x22a;
+
+/// More settings than these are shown in the page, which scrolls, and not in a window over it.
+const FIT: usize = 8;
+
 const FULL: &str = "There is no room for more. config.toml has switches for all of them.";
 
 impl Content {
@@ -233,6 +256,15 @@ impl Content {
             Tab::Plugins => content.plugins(view, known),
             Tab::Themes => content.themes(known, report),
             Tab::Backup => content.backup(view.asked, report),
+        }
+        content
+    }
+
+    /// The settings of one plugin, for a window that has the name and the line about it on top already.
+    pub fn of_plugin(subject: Subject, asked: bool, known: &Known) -> Self {
+        let mut content = Self::default();
+        if !content.mistake(known) {
+            content.settings(subject, asked, known);
         }
         content
     }
@@ -312,6 +344,40 @@ impl Content {
             about,
             on,
             message: self.message(Act::Flip(switch))?,
+        })
+    }
+
+    /// The switch of a plugin, with a gear before it if there is something to set.
+    fn plugin_row(
+        &mut self,
+        id: &'static str,
+        [name, about]: [&'static str; 2],
+        on: bool,
+        switch: Switch,
+        settings: Option<Subject>,
+    ) -> Option<Row> {
+        let Some(subject) = settings else {
+            return self.switch(id, name, about, on, switch);
+        };
+        // Both or none, so that no message is without its button.
+        if self.acts.len() + 2 > ROOM {
+            return None;
+        }
+        let gear = keep(&format!("configure-{id}"));
+        let gear = Button {
+            icon: Some(GEAR),
+            ..self.button(gear, "", false, Act::Configure(Some(subject)))?
+        };
+        let switch = End::Switch {
+            name,
+            on,
+            message: self.message(Act::Flip(switch))?,
+        };
+        Some(Row::Line {
+            id,
+            name,
+            about,
+            ends: vec![End::Button(gear), switch],
         })
     }
 
@@ -518,9 +584,17 @@ impl Content {
         if self.mistake(known) {
             return;
         }
-        let open = |plugin: &&UserPluginInfo| Some(plugin.id.as_str()) == view.plugin;
-        if let Some(plugin) = known.page.plugins.iter().find(open) {
-            return self.configure(plugin, view.asked, known);
+        if let Some(subject) = view.plugin
+            && let Some((name, about)) = head(subject, known)
+        {
+            let back = self.button("back", "← Back to Plugins", false, Act::Configure(None));
+            let mut section = vec![Block::Buttons(back.into_iter().collect())];
+            section.push(Block::Title(name));
+            if !about.is_empty() {
+                section.push(Block::Text(about));
+            }
+            self.sections.push(section);
+            return self.settings(subject, view.asked, known);
         }
         let states = &known.states;
         let filters = [
@@ -539,7 +613,9 @@ impl Content {
             let on = states.plugins[place];
             if filter.shows(on) {
                 let switch = Switch::Plugin(place);
-                rows.extend(self.switch(plugin.name, plugin.name, plugin.about, on, switch));
+                let texts = [plugin.name, plugin.about];
+                let settings = plugin.clear.is_some().then_some(Subject::BuiltIn(place));
+                rows.extend(self.plugin_row(plugin.name, texts, on, switch, settings));
             }
         }
         let mut section = vec![
@@ -585,25 +661,10 @@ impl Content {
             // Its own id could be one that another row of the page has.
             let row_id = keep(&format!("mine-{id}"));
             let switch = Switch::Mine(id);
-            match self.switch(row_id, keep(&plugin.name), keep(&about), on, switch) {
-                Some(row) => rows.push(row),
-                None => full = true,
-            }
-            let count = plugin.settings.len();
-            if count == 0 && plugin.settings_note.is_none() {
-                continue;
-            }
-            let texts = [
-                keep(&format!("{}: Settings", plugin.name)),
-                match count {
-                    0 => "Not known yet.",
-                    1 => "1 setting.",
-                    _ => keep(&format!("{count} settings.")),
-                },
-                "Configure",
-            ];
-            let row_id = keep(&format!("configure-{id}"));
-            match self.button_row(row_id, texts, false, Act::Configure(Some(id))) {
+            let texts = [keep(&plugin.name), keep(&about)];
+            let has_settings = !plugin.settings.is_empty() || plugin.settings_note.is_some();
+            let settings = has_settings.then_some(Subject::Mine(id));
+            match self.plugin_row(row_id, texts, on, switch, settings) {
                 Some(row) => rows.push(row),
                 None => full = true,
             }
@@ -621,30 +682,43 @@ impl Content {
         self.sections.push(section);
     }
 
-    /// The settings of one plugin, in the place of the list.
-    fn configure(&mut self, plugin: &UserPluginInfo, asked: bool, known: &Known) {
-        let id = keep(&plugin.id);
-        let back = self.button("back", "← Back to Plugins", false, Act::Configure(None));
+    /// What can be set for one plugin. Its name and the line about it are above that already.
+    fn settings(&mut self, subject: Subject, asked: bool, known: &Known) {
+        match subject {
+            Subject::BuiltIn(place) => {
+                let clear = PLUGINS.get(place).and_then(|plugin| plugin.clear.as_ref());
+                if let Some(clear) = clear {
+                    self.clear(clear, asked);
+                }
+            }
+            Subject::Mine(id) => {
+                if let Some(plugin) = known.page.plugins.iter().find(|p| p.id == id) {
+                    self.mine(id, plugin, asked, known);
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self, clear: &Clear, asked: bool) {
         let (label, act) = if asked {
-            ("Yes, Reset", Act::Defaults(id))
+            ("Yes, Clear", Act::Send(clear.action))
         } else {
-            ("Reset to defaults", Act::AskDefaults)
+            ("Clear", Act::AskClear)
         };
-        let reset = (!plugin.settings.is_empty())
-            .then(|| self.button("defaults", label, asked, act))
-            .flatten();
-        let mut section = vec![Block::Buttons(back.into_iter().chain(reset).collect())];
+        let texts = [clear.name, clear.about, label];
+        let row = self.button_row("clear", texts, asked, act);
+        let mut section = vec![Block::Rows(row.into_iter().collect())];
         if asked {
-            section.push(Block::Text(
-                "Are you sure? This takes the plugin's own values out of config.toml.",
+            section.push(Block::Note(
+                Tone::Attention,
+                "Are you sure? This cannot be undone.",
             ));
         }
         self.sections.push(section);
+    }
 
-        let mut section = vec![Block::Title(keep(&plugin.name))];
-        if !plugin.about.is_empty() {
-            section.push(Block::Text(keep(&plugin.about)));
-        }
+    fn mine(&mut self, id: &'static str, plugin: &UserPluginInfo, asked: bool, known: &Known) {
+        let mut section = Vec::new();
         let on = known.states.mine.contains(&plugin.id);
         if !on {
             section.push(Block::Text(
@@ -654,6 +728,15 @@ impl Content {
             let text = format!("Not running: {}", clean(problem, PROBLEM));
             section.push(Block::Text(keep(&text)));
         }
+        // First, so that there is a message left for it. It stands below the settings.
+        let (label, act) = if asked {
+            ("Yes, Reset", Act::Defaults(id))
+        } else {
+            ("Reset to defaults", Act::AskDefaults)
+        };
+        let reset = (!plugin.settings.is_empty())
+            .then(|| self.button("defaults", label, asked, act))
+            .flatten();
         let values = known.states.values.get(&plugin.id);
         let rows: Vec<_> = plugin
             .settings
@@ -671,6 +754,14 @@ impl Content {
         }
         if let Some(note) = &plugin.settings_note {
             section.push(Block::Text(keep(note)));
+        }
+        if let Some(reset) = reset {
+            section.push(Block::Buttons(vec![reset]));
+        }
+        if asked {
+            section.push(Block::Text(
+                "Are you sure? This takes the plugin's own values out of config.toml.",
+            ));
         }
         self.sections.push(section);
     }
@@ -917,6 +1008,31 @@ impl Content {
     }
 }
 
+/// The name of a plugin and the line about it. `None` if it is gone.
+pub fn head(subject: Subject, known: &Known) -> Option<(&'static str, &'static str)> {
+    match subject {
+        Subject::BuiltIn(place) => {
+            let plugin = PLUGINS.get(place)?;
+            Some((plugin.name, plugin.about))
+        }
+        Subject::Mine(id) => {
+            let plugin = known.page.plugins.iter().find(|p| p.id == id)?;
+            Some((keep(&plugin.name), keep(&plugin.about)))
+        }
+    }
+}
+
+/// Whether the settings of this plugin have room in a window that does not scroll.
+pub fn fits(subject: Subject, known: &Known) -> bool {
+    match subject {
+        Subject::BuiltIn(_) => true,
+        Subject::Mine(id) => {
+            let plugin = known.page.plugins.iter().find(|p| p.id == id);
+            plugin.is_some_and(|plugin| plugin.settings.len() <= FIT)
+        }
+    }
+}
+
 /// The version and, if the settings can be read, how many plugins are on.
 fn summary(known: &Known) -> String {
     let mut text = concat!("Version ", env!("CARGO_PKG_VERSION")).to_owned();
@@ -1007,7 +1123,10 @@ mod tests {
     }
 
     fn content(tab: Tab, view: View, known: &Known) -> Content {
-        let content = Content::new(tab, &view, known, &Report::default(), false);
+        checked(Content::new(tab, &view, known, &Report::default(), false))
+    }
+
+    fn checked(content: Content) -> Content {
         // Whatever the tab, each message leads to one act, and each id is there once.
         let mut messages = Vec::new();
         let mut ids = HashSet::new();
@@ -1025,10 +1144,12 @@ mod tests {
                     for row in rows {
                         match row {
                             Row::Button { button: b, .. } => click(b.id, b.message),
-                            Row::Line { ends, .. } => {
+                            Row::Line { id, ends, .. } => {
                                 for end in ends {
-                                    if let End::Button(b) = end {
-                                        click(b.id, b.message);
+                                    match end {
+                                        End::Button(b) => click(b.id, b.message),
+                                        End::Switch { message, .. } => click(id, *message),
+                                        End::Text(_) | End::Swatch(_) => {}
                                     }
                                 }
                             }
@@ -1080,7 +1201,7 @@ mod tests {
             problem: "no id".into(),
         });
         let all = content(Tab::Plugins, View::START, &known);
-        assert_eq!(all.acts.len(), 3 + PLUGINS.len() + 2);
+        assert_eq!(all.acts.len(), 3 + PLUGINS.len() + 1 + 2);
         assert!(all.acts.contains(&Act::Flip(Switch::Mine("p0"))));
         let shown = texts(&all);
         assert!(
@@ -1118,9 +1239,11 @@ mod tests {
         known
     }
 
+    const P1: Subject = Subject::Mine("p1");
+
     const OPEN: View = View {
         tab: Some(Tab::Plugins),
-        plugin: Some("p1"),
+        plugin: Some(P1),
         ..View::START
     };
 
@@ -1136,8 +1259,12 @@ mod tests {
             {"key":"t","type":"string","label":"Words","default":"","value":""},
         ]));
         let list = content(Tab::Plugins, View::START, &known);
-        assert!(list.acts.contains(&Act::Configure(Some("p1"))));
-        assert!(!list.acts.contains(&Act::Configure(Some("p0"))));
+        assert!(list.acts.contains(&Act::Configure(Some(P1))));
+        assert!(
+            !list
+                .acts
+                .contains(&Act::Configure(Some(Subject::Mine("p0"))))
+        );
 
         let mut known = known;
         let values = serde_json::json!({"n": 7, "s": "x", "t": "two\nlines"});
@@ -1184,11 +1311,96 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_with_settings_has_a_gear_before_its_switch() {
+        let known = with_settings(serde_json::json!([
+            {"key":"b","type":"bool","label":"Flag","default":true,"value":true},
+        ]));
+        let list = content(Tab::Plugins, View::START, &known);
+        let rows: Vec<_> = list
+            .sections
+            .iter()
+            .flatten()
+            .filter_map(|block| match block {
+                Block::Rows(rows) => Some(rows),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        // One for each plugin, and nothing else.
+        assert_eq!(rows.len(), PLUGINS.len() + 2);
+        let geared: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Line { name, ends, .. } => match ends[..] {
+                    [End::Button(gear), End::Switch { on, .. }] => {
+                        assert_eq!((gear.icon, gear.label), (Some(GEAR), ""));
+                        Some((*name, on))
+                    }
+                    _ => panic!("{ends:?}"),
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(geared.len(), 2, "{geared:?}");
+        assert_eq!((geared[0].0, geared[1].0), ("MessageLogger", "Plugin 1"));
+    }
+
+    #[test]
+    fn a_window_has_the_same_settings_without_a_way_back() {
+        let mut known = with_settings(serde_json::json!([
+            {"key":"b","type":"bool","label":"Flag","default":true,"value":true},
+        ]));
+        let window = |asked, known: &Known| checked(Content::of_plugin(P1, asked, known));
+        let flip = Act::Turn(
+            Place {
+                plugin: "p1",
+                key: "b",
+            },
+            Turn::Flip,
+        );
+        assert_eq!(window(false, &known).acts, [Act::AskDefaults, flip]);
+        assert_eq!(window(true, &known).acts, [Act::Defaults("p1"), flip]);
+        assert_eq!(head(P1, &known), Some(("Plugin 1", "Does things.")));
+        assert!(fits(P1, &known));
+
+        let one = known.page.plugins[1].settings[0].clone();
+        known.page.plugins[1].settings = vec![one; FIT + 1];
+        assert!(!fits(P1, &known));
+
+        known.states.broken = Some("line 3".into());
+        assert_eq!(window(false, &known).acts, [Act::Send(Action::OpenConfig)]);
+        known.states.broken = None;
+        known.page.plugins.pop();
+        assert!(window(false, &known).acts.is_empty());
+        assert_eq!(head(P1, &known), None);
+    }
+
+    #[test]
+    fn clearing_a_history_takes_two_clicks() {
+        let known = known(0);
+        let place = PLUGINS.iter().position(|p| p.name == "MessageLogger");
+        let logger = Subject::BuiltIn(place.unwrap());
+        let list = content(Tab::Plugins, View::START, &known);
+        assert!(list.acts.contains(&Act::Configure(Some(logger))));
+        let acts = |asked| checked(Content::of_plugin(logger, asked, &known)).acts;
+        assert_eq!(acts(false), [Act::AskClear]);
+        assert_eq!(acts(true), [Act::Send(Action::ClearMessages)]);
+        // Also without the window.
+        let view = View {
+            tab: Some(Tab::Plugins),
+            plugin: Some(logger),
+            ..View::START
+        };
+        let page = content(Tab::Plugins, view, &known);
+        assert_eq!(page.acts, [Act::Configure(None), Act::AskClear]);
+    }
+
+    #[test]
     fn settings_that_are_not_known_yet_are_announced() {
         let mut known = with_settings(serde_json::json!([]));
         known.page.plugins[1].settings_note = Some("once it has run".into());
         let list = content(Tab::Plugins, View::START, &known);
-        assert!(list.acts.contains(&Act::Configure(Some("p1"))));
+        assert!(list.acts.contains(&Act::Configure(Some(P1))));
         let page = content(Tab::Plugins, OPEN, &known);
         assert_eq!(page.acts, [Act::Configure(None)]);
         assert!(texts(&page).contains("once it has run"));

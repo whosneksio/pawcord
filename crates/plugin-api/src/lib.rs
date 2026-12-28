@@ -161,6 +161,11 @@ pub trait Plugin: Send + Sync + 'static {
     fn on_client_op(&self, _op: &mut ClientOp) -> GatewayAction {
         GatewayAction::Allow
     }
+
+    /// Forgets what it has kept, in memory and on disk. Only after the user has asked for it. May wait for the disk.
+    fn clear(&self) -> Result<(), PluginError> {
+        Ok(())
+    }
 }
 
 /// One `[plugins.Name]` table of `config.toml`.

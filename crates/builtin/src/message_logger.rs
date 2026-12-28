@@ -315,6 +315,27 @@ impl Log {
         self.kept.retain(|known| known != id);
     }
 
+    /// Forgets all histories, and returns the messages that had one: whether each is deleted, and how Discord
+    /// last sent it.
+    fn clear(&mut self) -> Vec<(bool, Message)> {
+        let mut cleared = Vec::new();
+        let kept = std::mem::take(&mut self.kept);
+        self.messages.retain(|id, logged| {
+            if !logged.has_history() {
+                return true;
+            }
+            cleared.push((logged.deleted, logged.message.clone()));
+            logged.edits.clear();
+            logged.since = 0;
+            // One that is still in Discord may be deleted later, and would have to be known then.
+            !logged.deleted && !kept.contains(id)
+        });
+        let messages = &self.messages;
+        self.order.retain(|id| messages.contains_key(id));
+        self.changed = true;
+        cleared
+    }
+
     fn is_deleted(&self, id: &str) -> bool {
         self.messages.get(id).is_some_and(|logged| logged.deleted)
     }
@@ -715,6 +736,35 @@ impl Plugin for MessageLogger {
             _ => GatewayAction::Allow,
         }
     }
+
+    fn clear(&self) -> Result<(), PluginError> {
+        let cleared = self.log().clear();
+        tracing::info!(
+            messages = cleared.len(),
+            "MessageLogger: forgot all deleted messages and earlier texts"
+        );
+        // The thread that saves would do it too, but not if saving is off or the file can't be read.
+        let saved = match &self.vault {
+            Some(vault) if !matches!(vault.load(), Ok(None)) => vault.save(b"[]"),
+            _ => Ok(()),
+        };
+        for (deleted, mut message) in cleared {
+            if deleted {
+                let mut gone = Message::new();
+                for key in ["id", "channel_id", "guild_id"] {
+                    if let Some(value) = message.remove(key) {
+                        gone.insert(key.into(), value);
+                    }
+                }
+                self.inject("MESSAGE_DELETE", gone.into());
+            } else {
+                // Phoenix knows the reactions better than this copy does.
+                message.remove("reactions");
+                self.inject("MESSAGE_UPDATE", message.into());
+            }
+        }
+        saved.map_err(|error| PluginError(format!("could not empty {SAVED_FILE}: {error}")))
+    }
 }
 
 #[cfg(test)]
@@ -936,6 +986,41 @@ mod tests {
         logger.log().changed = true;
         assert!(!logger.log().saved);
         assert_eq!(vault.0.lock().unwrap().as_deref(), Some(&b"locked"[..]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn clearing_forgets_all_histories() {
+        let (logger, sent) = logger();
+        for id in [10, 11, 12] {
+            dispatch(&logger, "MESSAGE_CREATE", message(id, "2", "one"));
+        }
+        let gone = json!({ "id": "10", "channel_id": "7", "guild_id": "8" });
+        dispatch(&logger, "MESSAGE_DELETE", gone.clone());
+        dispatch(&logger, "MESSAGE_UPDATE", message(11, "2", "two"));
+        logger.clear().unwrap();
+        let mut sent = std::mem::take(&mut *sent.0.lock().unwrap());
+        sent.sort_by(|a, b| a.0.cmp(&b.0));
+        let expected = [
+            ("MESSAGE_DELETE".to_owned(), gone.clone()),
+            ("MESSAGE_UPDATE".to_owned(), message(11, "2", "two")),
+        ];
+        assert_eq!(sent, expected);
+        assert_eq!(logger.log().order, ["11", "12"]);
+        // Those that are still there are kept again when they go.
+        dispatch(&logger, "MESSAGE_DELETE", json!({ "id": "11" }));
+        assert!(logger.log().is_deleted("11") && !logger.log().is_deleted("10"));
+
+        // The file is emptied, whether it is in use, unreadable or from an earlier time.
+        for (settings, content) in [("", "[]"), ("", "locked"), ("persist = false", "[1]")] {
+            let vault = Arc::new(Memory::default());
+            *vault.0.lock().unwrap() = Some(content.into());
+            let logger = with_vault(settings, &vault).await;
+            logger.clear().unwrap();
+            assert_eq!(vault.0.lock().unwrap().as_deref(), Some(&b"[]"[..]));
+        }
+        let vault = Arc::new(Memory::default());
+        with_vault("persist = false", &vault).await.clear().unwrap();
+        assert!(vault.0.lock().unwrap().is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]

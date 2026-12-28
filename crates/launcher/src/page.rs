@@ -2,11 +2,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use pawcord_plugin_api::css;
+use pawcord_plugin_api::catalog::PLUGINS;
 use pawcord_plugin_api::page::{Action, BrokenPlugin, PageState, UserPluginInfo, replace};
 use pawcord_plugin_api::theme::CONFIG_FILE;
+use pawcord_plugin_api::toast::{Level, Toast};
+use pawcord_plugin_api::{Plugin, css};
 use pawcord_scripting::{Status, UserPlugins};
 use time::OffsetDateTime;
 
@@ -43,10 +46,10 @@ pub fn state(plugins: &UserPlugins) -> PageState {
     }
 }
 
-/// Does what a button asks for, except those that restart Phoenix.
+/// Does what a button asks for, except those that restart Phoenix or that a plugin has to do.
 pub fn act(action: Action, data: &Path) -> Result<()> {
     match action {
-        Action::Restart | Action::ResumeNormal | Action::SafeMode => {}
+        Action::Restart | Action::ResumeNormal | Action::SafeMode | Action::ClearMessages => {}
         // Not the program for .toml files, since many computers have none.
         Action::OpenConfig => open("notepad.exe", &data.join(CONFIG_FILE))?,
         Action::OpenPlugins => {
@@ -69,6 +72,16 @@ pub fn act(action: Action, data: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Has a built-in plugin forget what it has kept, if this is the action for that. `None` if not.
+pub fn clear(action: Action, built_in: &[Arc<dyn Plugin>]) -> Option<Result<Toast>> {
+    let info = PLUGINS
+        .iter()
+        .find(|info| info.clear.as_ref().is_some_and(|c| c.action == action))?;
+    let plugin = built_in.iter().find(|plugin| plugin.name() == info.name)?;
+    let done = Toast::new(Level::Success, &format!("{}: history cleared", info.name));
+    Some(plugin.clear().map(|()| done).map_err(Into::into))
 }
 
 /// The file with the user's own colours, made if it isn't there.
@@ -127,6 +140,18 @@ mod tests {
         let copy = copies[0].as_ref().unwrap().path();
         assert_eq!(std::fs::read_to_string(copy).unwrap(), "port = ");
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_history_is_cleared_by_its_own_plugin() {
+        let built_in: Vec<_> = pawcord_builtin::all(&Default::default(), None)
+            .unwrap()
+            .into_iter()
+            .map(|(plugin, _)| plugin)
+            .collect();
+        let toast = clear(Action::ClearMessages, &built_in).unwrap().unwrap();
+        assert_eq!(toast.title, "MessageLogger: history cleared");
+        assert!(clear(Action::OpenLogs, &built_in).is_none());
     }
 
     #[test]

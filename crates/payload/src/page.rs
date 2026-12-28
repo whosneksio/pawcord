@@ -25,8 +25,11 @@ use pawcord_plugin_api::page::Action;
 use pawcord_scanner::{Fingerprint, PeImage, Rva, Scanner, Tolerance};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 
-use crate::switches::Switches;
-use crate::tabs::{Act, Block, Button, COLUMNS, Content, End, FIRST, Report, Row, Tab, View};
+use crate::editor::dialog;
+use crate::switches::{Known, Switches};
+use crate::tabs::{
+    Act, Block, Button, COLUMNS, Content, End, FIRST, Report, Row, Subject, Tab, View, fits, head,
+};
 use crate::{native, sidebar};
 
 pub const FEATURE: &str = "pawcord page in the settings";
@@ -172,8 +175,9 @@ struct Context {
 #[repr(C, align(16))]
 struct RawButton([u8; 0x260]);
 
-/// In it: 0 for one that stands out, 1 for a quiet one.
+/// In it: 0 for one that stands out, 1 for a quiet one, 8 for an icon without a background.
 const BUTTON_LOOK: usize = 0x25d;
+const ICON_ONLY: u8 = 8;
 /// In it: the number of the icon before the text, or 0xffff.
 const BUTTON_ICON: usize = 0x23a;
 
@@ -197,6 +201,9 @@ mod style {
     pub const WIDTH: usize = 0x1e8;
     pub const HEIGHT: usize = 0x1f0;
     pub const LEAST_WIDTH: usize = 0x1f8;
+    /// Where the things in a line stand, across it.
+    pub const ALIGN: usize = 0x279;
+    pub const CENTRE: u8 = 4;
     /// 1 for an element that takes no room and lies over what is around it.
     pub const POSITION: usize = 0x275;
 }
@@ -274,6 +281,8 @@ static SHOWN: OnceLock<Mutex<Shown>> = OnceLock::new();
 /// The view of the page, once it was drawn.
 static PAGE_VIEW: AtomicU64 = AtomicU64::new(0);
 static OPEN: Mutex<View> = Mutex::new(View::START);
+/// What the window over the page shows, see [`crate::editor::dialog`].
+static DIALOG: Mutex<View> = Mutex::new(View::START);
 
 /// What the page was drawn from.
 struct Shown {
@@ -281,6 +290,31 @@ struct Shown {
     switches: Switches,
     /// What each message of the last drawing stands for.
     acts: Vec<Act>,
+    /// The same for the window over the page.
+    dialog_acts: Vec<Act>,
+}
+
+impl Shown {
+    fn known(&mut self) -> Known {
+        let mut known = self.switches.known();
+        known.quick = crate::quick::shown();
+        known
+    }
+}
+
+/// Where a click was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Page,
+    Dialog,
+}
+
+/// What Phoenix's functions have to open after a click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Nothing,
+    CssEditor,
+    Dialog,
 }
 
 /// Phoenix's functions for elements.
@@ -298,6 +332,7 @@ struct Parts {
     text: unsafe extern "C-unwind" fn(*const Text, *const u8) -> Node,
     /// Text style, colour, a value for the colour [`OWN_COLOUR`], the text and the theme's colours.
     note: unsafe extern "C-unwind" fn(u16, u32, u32, *const Text, *const u8) -> Node,
+    /// Its id, the text before it, more about it, whether it is on, and what a click sends.
     switch: unsafe extern "C-unwind" fn(
         *const Text,
         *const Text,
@@ -482,6 +517,7 @@ pub unsafe fn prepare(image: &PeImage, resolved: &Resolved, folder: &Path) {
             folder: folder.to_owned(),
             switches: Switches::new(folder),
             acts: Vec::new(),
+            dialog_acts: Vec::new(),
         }));
         let _ = PARTS.set(parts);
     }
@@ -601,7 +637,7 @@ impl Parts {
                     about,
                     on,
                     message,
-                } => (*id, self.switch(name, about, *on, *message, colours)),
+                } => (*id, self.switch(name, Some(about), *on, *message, colours)),
             };
             (self.row)(id.as_ptr(), id.len(), node)
         }
@@ -631,11 +667,18 @@ impl Parts {
         // SAFETY: as for a line of buttons. The texts are constants.
         unsafe {
             let mut line = (self.gap)((self.flex)((self.node)()), (self.pixels)(8));
+            // A button is higher than a switch.
+            if let Some(style) = self.style {
+                style(&mut line).add(style::ALIGN).write(style::CENTRE);
+            }
             for end in ends {
                 let node = match end {
                     End::Button(button) => self.button(button, colours),
                     End::Text(text) => (self.text)(&Text::new(text), colours),
                     End::Swatch(colour) => self.coloured(SMALL, "■", *colour, colours),
+                    End::Switch {
+                        name, on, message, ..
+                    } => self.switch(name, None, *on, *message, colours),
                 };
                 line = (self.add)(line, node);
             }
@@ -654,22 +697,34 @@ impl Parts {
             let (id, label) = (button.id, Text::new(button.label));
             (self.button)(plain.as_mut_ptr(), id.as_ptr(), id.len(), &label);
             let look = plain.as_mut_ptr().cast::<u8>().add(BUTTON_LOOK);
-            look.write((!button.primary).into());
+            look.write(if button.label.is_empty() {
+                ICON_ONLY
+            } else {
+                (!button.primary).into()
+            });
             if let Some(icon) = button.icon {
                 let place = plain.as_mut_ptr().cast::<u8>().add(BUTTON_ICON);
                 place.cast::<u16>().write(icon);
             }
             (self.button_message)(ready.as_mut_ptr(), plain.as_mut_ptr(), button.message);
-            (self.button_node)(ready.as_mut_ptr(), colours)
+            let node = (self.button_node)(ready.as_mut_ptr(), colours);
+            if button.label.is_empty() {
+                // Not as wide as one with a text.
+                self.sized(node, &[(style::LEAST_WIDTH, Length::Pixels(0.0))])
+            } else {
+                node
+            }
         }
     }
 
+    /// Without a line about it, its name is only for screen readers.
+    ///
     /// # Safety
     /// As [`Self::row`].
     unsafe fn switch(
         &self,
         name: &'static str,
-        about: &'static str,
+        about: Option<&'static str>,
         on: bool,
         message: u8,
         colours: *const u8,
@@ -684,18 +739,28 @@ impl Parts {
                 weak: 1,
                 value: message,
             });
-            let (name, note) = (Text::new(name), Text::new(about));
+            let shown = Text::new(if about.is_some() { name } else { "" });
+            let name = Text::new(name);
+            // Phoenix's switches without a note have neither of the two.
+            let (note, note_node) = match about {
+                Some(about) => {
+                    let note = Text::new(about);
+                    (note, (self.note)(SMALL, 2, 0, &note, colours))
+                }
+                None => (Text::NONE, null_mut()),
+            };
             let extras = Extras {
-                spoken_name: Text::NONE,
+                // Else it is the text before it.
+                spoken_name: if about.is_some() { Text::NONE } else { name },
                 note,
                 unused: 0,
-                note_node: (self.note)(SMALL, 2, 0, &note, colours),
+                note_node,
                 badge: [0; 2],
                 icon: 0xffff,
             };
             (self.switch)(
                 &name,
-                &name,
+                &shown,
                 &extras,
                 on.into(),
                 0,
@@ -950,8 +1015,7 @@ fn content() -> Option<Content> {
         view.tab?
     };
     let mut shown = SHOWN.get()?.lock().unwrap_or_else(|e| e.into_inner());
-    let mut known = shown.switches.known();
-    known.quick = crate::quick::shown();
+    let known = shown.known();
     let nothing = Report::default();
     let report = native::REPORT.get().unwrap_or(&nothing);
     let content = Content::new(tab, &view, &known, report, alone);
@@ -959,17 +1023,71 @@ fn content() -> Option<Content> {
     Some(content)
 }
 
-/// Does what the click with this message is for. `None` if it isn't one of ours. Says whether to open the editor,
-/// for which Phoenix's functions are needed.
-fn carry_out(message: u8) -> Option<bool> {
-    let place = usize::from(message.checked_sub(FIRST)?);
+fn dialog_view() -> MutexGuard<'static, View> {
+    DIALOG.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the window over the page shows: its title, the line below that, and the rest.
+pub fn dialog_content() -> Option<(&'static str, &'static str, Content)> {
+    let view = *dialog_view();
+    let subject = view.plugin?;
     let mut shown = SHOWN.get()?.lock().unwrap_or_else(|e| e.into_inner());
-    let act = *shown.acts.get(place)?;
-    let mut view = view();
-    view.asked = matches!(act, Act::AskReset | Act::AskRestart | Act::AskDefaults);
+    let known = shown.known();
+    let (title, about) = head(subject, &known)?;
+    let content = Content::of_plugin(subject, view.asked, &known);
+    shown.dialog_acts.clone_from(&content.acts);
+    Some((title, about, content))
+}
+
+/// The element for [`dialog_content`]. `None` if the page is not prepared.
+///
+/// # Safety
+/// Only while Phoenix is drawing, with its app, and outside of a [`HookGuard`]. Phoenix has to take it over.
+pub unsafe fn draw(content: &Content, app: *mut c_void) -> Option<*mut c_void> {
+    let parts = PARTS.get()?;
+    // SAFETY: the caller's promise.
+    Some(unsafe { parts.content(content, parts.colours(app)) })
+}
+
+/// Does what a click in the window over the page is for.
+pub fn dialog_click(message: u8) {
+    carry_out(Place::Dialog, message);
+}
+
+/// Shows the settings of a plugin: in a window over the page, if there is one and they have room in it.
+fn configure(subject: Option<Subject>, shown: &mut Shown, view: &mut View) -> Next {
+    if let Some(subject) = subject
+        && dialog::is_on()
+        && fits(subject, &shown.known())
+    {
+        *dialog_view() = View {
+            plugin: Some(subject),
+            ..View::START
+        };
+        return Next::Dialog;
+    }
+    view.plugin = subject;
+    Next::Nothing
+}
+
+/// Does what the click with this message is for. `None` if it isn't one of ours. Says what is left to do, for which
+/// Phoenix's functions are needed.
+fn carry_out(place: Place, message: u8) -> Option<Next> {
+    let number = usize::from(message.checked_sub(FIRST)?);
+    let mut shown = SHOWN.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    let (acts, mut view) = match place {
+        Place::Page => (&shown.acts, view()),
+        Place::Dialog => (&shown.dialog_acts, dialog_view()),
+    };
+    let act = *acts.get(number)?;
+    let mut next = Next::Nothing;
+    view.asked = matches!(
+        act,
+        Act::AskReset | Act::AskRestart | Act::AskDefaults | Act::AskClear
+    );
     match act {
-        Act::AskReset | Act::AskRestart | Act::AskDefaults => {}
-        Act::Configure(plugin) => view.plugin = plugin,
+        Act::AskReset | Act::AskRestart | Act::AskDefaults | Act::AskClear => {}
+        Act::Configure(subject) => next = configure(subject, &mut shown, &mut view),
         Act::Turn(place, turn) => {
             if let Err(error) = shown.switches.turn(place, turn) {
                 tracing::warn!(%error, ?place, "not set");
@@ -986,8 +1104,7 @@ fn carry_out(message: u8) -> Option<bool> {
             }
             ask(Action::OpenConfig, &shown.folder);
         }
-        // Below.
-        Act::EditCss => {}
+        Act::EditCss => next = Next::CssEditor,
         Act::TestToast => crate::toasts::test(),
         Act::Open(tab) => view.open(Some(tab)),
         Act::Show(filter) => view.filter = filter,
@@ -1001,13 +1118,13 @@ fn carry_out(message: u8) -> Option<bool> {
             ask(action, &shown.folder);
         }
     }
-    Some(act == Act::EditCss)
+    Some(next)
 }
 
 pub fn ask(action: Action, folder: &Path) {
     if !matches!(
         action,
-        Action::Restart | Action::ResetConfig | Action::ResumeNormal
+        Action::Restart | Action::ResetConfig | Action::ResumeNormal | Action::ClearMessages
     ) {
         // Else the launcher's window would open behind Discord's. No harm if that fails.
         // SAFETY: takes no pointers.
@@ -1092,12 +1209,14 @@ unsafe extern "C-unwind" fn message(phase: u8, click: *const Click) -> usize {
         (click.window, click.app, click.page, click.message)
     };
     if sent >= FIRST {
-        let edit = GUARD.run(|| carry_out(sent)).flatten();
+        let next = GUARD.run(|| carry_out(Place::Page, sent)).flatten();
         // SAFETY: the app and the window that send the click, and the numbers of the view that it goes to, or of
         // the one around it.
         unsafe {
-            if edit == Some(true) {
-                crate::editor::open(window, app);
+            match next {
+                Some(Next::CssEditor) => crate::editor::open(window, app),
+                Some(Next::Dialog) => dialog::open(window, app),
+                Some(Next::Nothing) | None => {}
             }
             redraw(app, sidebar::settings_view().unwrap_or(*page));
         }
