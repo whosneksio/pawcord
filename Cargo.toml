@@ -12,10 +12,10 @@ publish = false
 pawcord-cert = { path = "crates/cert" }
 pawcord-plugin-api = { path = "crates/plugin-api" }
 pawcord-proxy = { path = "crates/proxy" }
-pawcord-plugins = { path = "crates/plugins" }
+pawcord-builtin = { path = "crates/builtin" }
 pawcord-scanner = { path = "crates/scanner" }
 pawcord-hooks = { path = "crates/hooks" }
-pawcord-user-plugins = { path = "crates/user-plugins" }
+pawcord-scripting = { path = "crates/scripting" }
 
 tokio = { version = "1.55", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }

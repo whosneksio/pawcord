@@ -32,25 +32,24 @@ pub unsafe fn apply(image: &PeImage, folder: &Path) {
     }
 }
 
+/// All of Phoenix's colours, as it reads them, and what comes after them.
+pub fn json(image: &PeImage) -> Option<&str> {
+    let data = image.bytes(image.section(".rdata")?.range.clone())?;
+    let marker = memchr::memmem::find(data, MARKER)?;
+    std::str::from_utf8(&data[json_range(data, marker)?]).ok()
+}
+
 /// # Safety
 /// As [`apply`].
 unsafe fn try_apply(image: &PeImage, folder: &Path) -> Result<(), ThemeError> {
     // Read here and not by the launcher, so a restart of Phoenix alone brings new colours.
     let theme = Theme::from_config(&std::fs::read_to_string(folder.join(CONFIG_FILE))?)?;
-    if theme == Theme::default() {
+    if theme.before_start() == Theme::default() {
         return Ok(());
     }
     let start = Instant::now();
-    let section = image
-        .section(".rdata")
-        .ok_or(ThemeError::NotFound)?
-        .range
-        .clone();
     let (address, changes, unknown) = {
-        let data = image.bytes(section.clone()).ok_or(ThemeError::NotFound)?;
-        let marker = memchr::memmem::find(data, MARKER).ok_or(ThemeError::NotFound)?;
-        let range = json_range(data, marker).ok_or(ThemeError::NotFound)?;
-        let text = std::str::from_utf8(&data[range.clone()]).map_err(|_| ThemeError::NotFound)?;
+        let text = json(image).ok_or(ThemeError::NotFound)?;
         let result = theme.recolour(text)?;
         (text.as_ptr(), result.changes, result.unknown)
     };

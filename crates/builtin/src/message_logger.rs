@@ -21,8 +21,8 @@ const SAVE: Duration = Duration::from_secs(2);
 pub const SAVED_FILE: &str = "deleted-messages.bin";
 const DAY: u64 = 24 * 60 * 60;
 
-/// Keeps deleted messages, and the earlier text of edited ones. In memory only, unless the user has it saved,
-/// and then nothing but these.
+/// Keeps deleted messages, and the earlier text of edited ones. Only these are saved, unless the user turns
+/// that off.
 ///
 /// Phoenix gets a deletion as an update that marks the message. Discord no longer has that message, so
 /// whatever Phoenix later asks about it is answered here.
@@ -53,7 +53,7 @@ struct Settings {
     edits: bool,
     ignore_bots: bool,
     ignore_self: bool,
-    /// Whether they are still there after a restart. Off, since these are words that others took back.
+    /// Whether they are still there after a restart.
     persist: bool,
     /// For how long, then.
     persist_days: u32,
@@ -67,7 +67,7 @@ impl Default for Settings {
             edits: true,
             ignore_bots: true,
             ignore_self: false,
-            persist: false,
+            persist: true,
             persist_days: 30,
         }
     }
@@ -75,9 +75,67 @@ impl Default for Settings {
 
 type Message = Map<String, Value>;
 
+/// What servers and channels are called, for the log lines. Without a name, those have only the id.
+#[derive(Default)]
+struct Names {
+    guilds: HashMap<String, String>,
+    /// The name, which a direct message has none of, and the server.
+    channels: HashMap<String, (Option<String>, Option<String>)>,
+}
+
+impl Names {
+    fn guild(&mut self, guild: &Value) {
+        let Some(id) = guild["id"].as_str() else {
+            return;
+        };
+        // Newer clients get it one level deeper.
+        let name = guild["name"]
+            .as_str()
+            .or_else(|| guild["properties"]["name"].as_str());
+        if let Some(name) = name {
+            self.guilds.insert(id.to_owned(), name.to_owned());
+        }
+        for key in ["channels", "threads"] {
+            for channel in guild[key].as_array().into_iter().flatten() {
+                self.channel(channel, Some(id));
+            }
+        }
+    }
+
+    fn channel(&mut self, channel: &Value, guild: Option<&str>) {
+        let Some(id) = channel["id"].as_str() else {
+            return;
+        };
+        let name = channel["name"].as_str().map(Into::into);
+        let guild = guild.or(channel["guild_id"].as_str()).map(Into::into);
+        self.channels.insert(id.to_owned(), (name, guild));
+    }
+
+    /// The channel and the server of a message, which has no server if it is a direct one.
+    fn place(&self, message: &Message) -> (String, Option<String>) {
+        let with_id = |name: Option<&String>, id: &str| match name {
+            Some(name) => format!("{name} ({id})"),
+            None => id.to_owned(),
+        };
+        let id = text(message, "channel_id");
+        let known = self.channels.get(id);
+        let channel = with_id(known.and_then(|(name, _)| name.as_ref()), id);
+        // Messages from a channel's history don't say which server they are in.
+        let guild = message
+            .get("guild_id")
+            .and_then(Value::as_str)
+            .or_else(|| known?.1.as_deref());
+        (
+            channel,
+            guild.map(|guild| with_id(self.guilds.get(guild), guild)),
+        )
+    }
+}
+
 #[derive(Default)]
 struct Log {
     me: Option<String>,
+    names: Names,
     messages: HashMap<String, Logged>,
     /// Oldest first.
     order: VecDeque<String>,
@@ -111,6 +169,10 @@ fn text<'a>(message: &'a Message, key: &str) -> &'a str {
 
 fn author(message: &Message) -> Option<&str> {
     message.get("author")?.get("id")?.as_str()
+}
+
+fn username(message: &Message) -> Option<&str> {
+    message.get("author")?.get("username")?.as_str()
 }
 
 fn snowflake(id: &str) -> u64 {
@@ -172,9 +234,6 @@ impl Logged {
         let content = text(&message, "content");
         if !content.is_empty() {
             parts.push(content.to_owned());
-        }
-        if self.deleted {
-            parts.push("-# 🗑️ deleted".to_owned());
         }
         let mut shown = parts.join("\n");
         if self.deleted {
@@ -327,10 +386,18 @@ impl MessageLogger {
         let me = log.me.clone();
         let Some(logged) = log.messages.get_mut(id) else {
             tracing::info!(
+                id,
                 "MessageLogger: a deletion went through, the message was never seen here"
             );
             return None;
         };
+        // Messages from a channel's history don't say which server they are in, and Phoenix ignores an
+        // update of a server's message that doesn't.
+        if let Some(guild) = guild {
+            logged.message.insert("guild_id".into(), guild.clone());
+        }
+        let (channel, server) = log.names.place(&logged.message);
+        let (channel, server) = (channel.as_str(), server.as_deref());
         let flags = logged
             .message
             .get("flags")
@@ -341,17 +408,23 @@ impl MessageLogger {
             || self.ignored(&logged.message, me.as_deref())
         {
             log.forget(id);
-            tracing::info!("MessageLogger: a deletion went through, the settings leave it out");
+            tracing::info!(
+                id,
+                channel,
+                server,
+                "MessageLogger: a deletion went through, the settings leave it out"
+            );
             return None;
         }
         logged.deleted = true;
         logged.since = now();
-        tracing::info!("MessageLogger: kept a deleted message");
-        // Messages from a channel's history don't say which server they are in, and Phoenix ignores an
-        // update of a server's message that doesn't.
-        if let Some(guild) = guild {
-            logged.message.insert("guild_id".into(), guild.clone());
-        }
+        tracing::info!(
+            id,
+            author = username(&logged.message),
+            channel,
+            server,
+            "MessageLogger: kept a deleted message"
+        );
         let mut view = logged.view(me.as_deref());
         // Phoenix knows the reactions better than this copy does.
         view.remove("reactions");
@@ -376,7 +449,12 @@ impl MessageLogger {
             logged.edits.push(old);
             logged.since = now();
             log.changed = true;
+            let (channel, server) = log.names.place(&logged.message);
             tracing::info!(
+                id = text(&logged.message, "id"),
+                author = username(&logged.message),
+                channel = channel.as_str(),
+                server = server.as_deref(),
                 own = author(&logged.message) == me.as_deref(),
                 "MessageLogger: kept an earlier text"
             );
@@ -472,6 +550,12 @@ impl Plugin for MessageLogger {
             responses: vec![Route::new(Method::GET, "/channels/*/messages")],
             events: vec![
                 "READY",
+                "GUILD_CREATE",
+                "GUILD_UPDATE",
+                "CHANNEL_CREATE",
+                "CHANNEL_UPDATE",
+                "THREAD_CREATE",
+                "THREAD_UPDATE",
                 "MESSAGE_CREATE",
                 "MESSAGE_UPDATE",
                 "MESSAGE_DELETE",
@@ -556,10 +640,23 @@ impl Plugin for MessageLogger {
     }
 
     fn on_dispatch(&self, event: &mut DispatchEvent) -> GatewayAction {
+        let mut log = self.log();
+        match event.name.as_str() {
+            "READY" => {
+                log.names = Names::default();
+                for guild in event.data["guilds"].as_array().into_iter().flatten() {
+                    log.names.guild(guild);
+                }
+            }
+            "GUILD_CREATE" | "GUILD_UPDATE" => log.names.guild(&event.data),
+            "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
+                log.names.channel(&event.data, None);
+            }
+            _ => {}
+        }
         let Some(data) = event.data.as_object_mut() else {
             return GatewayAction::Allow;
         };
-        let mut log = self.log();
         match event.name.as_str() {
             "READY" => {
                 tracing::info!("MessageLogger: watching");
@@ -674,14 +771,37 @@ mod tests {
         let (action, event) = dispatch(&logger, "MESSAGE_DELETE", gone);
         assert!(matches!(action, GatewayAction::Modify));
         assert_eq!(event.name, "MESSAGE_UPDATE");
-        assert_eq!(
-            event.data["content"],
-            format!("hello{DELETED_MARK}\n-# 🗑️ deleted{DELETED_MARK}")
-        );
+        assert_eq!(event.data["content"], format!("hello{DELETED_MARK}"));
         assert_eq!(event.data["guild_id"], "8");
         let (action, event) = dispatch(&logger, "MESSAGE_DELETE", json!({ "id": "11" }));
         assert!(matches!(action, GatewayAction::Allow));
         assert_eq!(event.name, "MESSAGE_DELETE");
+    }
+
+    #[test]
+    fn log_lines_name_the_place_if_they_can() {
+        let (logger, _) = logger();
+        let place = |message: Value| logger.log().names.place(message.as_object().unwrap());
+        let here = || json!({ "channel_id": "7" });
+        assert_eq!(place(here()), ("7".into(), None));
+        assert_eq!(place(message(10, "2", "x")), ("7".into(), Some("8".into())));
+
+        let guild = json!({ "id": "8", "properties": { "name": "Cats" }, "channels": [{ "id": "7", "name": "general" }] });
+        dispatch(&logger, "READY", json!({ "guilds": [guild] }));
+        let named = ("general (7)".into(), Some("Cats (8)".into()));
+        assert_eq!(place(message(10, "2", "x")), named);
+        // From a channel's history, without the server.
+        assert_eq!(place(here()), named);
+
+        let renamed = json!({ "id": "7", "guild_id": "8", "name": "chat" });
+        dispatch(&logger, "CHANNEL_UPDATE", renamed);
+        dispatch(
+            &logger,
+            "GUILD_UPDATE",
+            json!({ "id": "8", "name": "Dogs" }),
+        );
+        let named = ("chat (7)".into(), Some("Dogs (8)".into()));
+        assert_eq!(place(here()), named);
     }
 
     #[test]
@@ -790,14 +910,15 @@ mod tests {
         assert_eq!(ids, ["10"]);
         drop(logger);
 
-        let logger = with_vault("persist = true", &vault).await;
+        // Saved without being asked to.
+        let logger = with_vault("", &vault).await;
         let request = ask(Method::GET, "/channels/7/messages", None, Value::Null);
         let mut page = json!([]);
         logger.on_response(&request, &mut page).await;
         assert_eq!(page[0]["id"], "10");
 
         // Off, nothing comes back.
-        let logger = with_vault("", &vault).await;
+        let logger = with_vault("persist = false", &vault).await;
         assert!(logger.log().messages.is_empty());
     }
 

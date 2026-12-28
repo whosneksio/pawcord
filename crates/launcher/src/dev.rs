@@ -11,8 +11,8 @@ use pawcord_plugin_api::page::{ALLOW_UNSAFE_PLUGINS, GENERAL, USER_PLUGINS};
 use pawcord_plugin_api::theme::CONFIG_FILE;
 use pawcord_plugin_api::toast::Toast;
 use pawcord_plugin_api::{EventInjector, InjectError, PluginContext, Value};
-use pawcord_user_plugins::replay::{self, Outcome, REPLAY_FILE, Step};
-use pawcord_user_plugins::{LOG_TARGET, Status, load_one};
+use pawcord_scripting::replay::{self, Outcome, REPLAY_FILE, Step};
+use pawcord_scripting::{LOG_TARGET, Status, load_one};
 use tracing_subscriber::EnvFilter;
 
 use crate::console;
@@ -178,7 +178,7 @@ async fn follow(options: &Options, data: &Path) -> Result<()> {
 
 /// The plugin from its start until its files change.
 pub struct Round {
-    handle: pawcord_user_plugins::UserPlugins,
+    handle: pawcord_scripting::UserPlugins,
     plugins: Vec<Arc<dyn pawcord_plugin_api::Plugin>>,
     id: &'static str,
     steps: Vec<Step>,

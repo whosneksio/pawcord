@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use pawcord_builtin::{SAVED_FILE, SharedVault};
 use pawcord_launcher::process::{
-    Running, Suspended, check_dll, end_all, find_phoenix, inject_running, pulse, running,
+    Running, Suspended, check_dll, end_all, end_others, find_phoenix, inject_running, pulse,
+    running,
 };
 use pawcord_launcher::safe_mode::{News, POLL, Pulse, Watchdog};
 use pawcord_launcher::{config, console, dev, install, page, store};
@@ -21,10 +23,9 @@ use pawcord_plugin_api::native::{NativeReport, NativeStatus};
 use pawcord_plugin_api::page::{Action, STATE_FILE, replace};
 use pawcord_plugin_api::theme::CONFIG_FILE;
 use pawcord_plugin_api::toast::{self, Level, Toast};
-use pawcord_plugins::{SAVED_FILE, SharedVault};
 use pawcord_proxy::{Proxy, Switches, Upstream};
-use pawcord_user_plugins::replay::{REPLAY_FILE, Recorder};
-use pawcord_user_plugins::{LOG_TARGET, Status, UserPlugins};
+use pawcord_scripting::replay::{REPLAY_FILE, Recorder};
+use pawcord_scripting::{LOG_TARGET, Status, UserPlugins};
 use tokio::signal::windows::{CtrlBreak, CtrlC, CtrlClose, ctrl_break, ctrl_c, ctrl_close};
 use tokio::sync::mpsc;
 use tracing_subscriber::layer::SubscriberExt;
@@ -190,7 +191,7 @@ async fn run(options: Options) -> Result<()> {
     let authority = Arc::new(store::authority(&certificate, &data.join("ca.key"))?);
     let vault: SharedVault = Arc::new(store::SealedFile(data.join(SAVED_FILE)));
     let plugins =
-        pawcord_plugins::all(&config.plugins, Some(&vault)).map_err(|error| anyhow!(error))?;
+        pawcord_builtin::all(&config.plugins, Some(&vault)).map_err(|error| anyhow!(error))?;
     let states: Vec<_> = plugins.iter().map(|(p, on)| (p.name(), *on)).collect();
     let names: Vec<_> = states.iter().filter(|(_, on)| *on).map(|s| s.0).collect();
     let mut plugins: Vec<_> = plugins.into_iter().map(|(plugin, _)| plugin).collect();
@@ -205,7 +206,7 @@ async fn run(options: Options) -> Result<()> {
         );
     }
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, options.port.unwrap_or(config.port)));
-    let user_plugins = Arc::new(pawcord_user_plugins::load(
+    let user_plugins = Arc::new(pawcord_scripting::load(
         &data,
         &config.user_plugins,
         config.general.allow_unsafe_plugins,
@@ -401,10 +402,15 @@ impl Client {
         suspended.resume().map(Some)
     }
 
-    /// A Phoenix that runs already is without pawcord, so it makes way for one with it.
+    /// A Discord that runs already is without pawcord, so it makes way for one with it.
     fn first_start(&mut self, pid: Option<u32>) -> Result<Option<Running>> {
-        if pid.is_none() && !running(&self.phoenix)?.is_empty() {
-            return self.restart(Action::Restart);
+        if pid.is_none() {
+            check_dll(&self.dll)?;
+            // First, as the starter among them could still start a Phoenix.
+            end_others(&self.phoenix, Duration::from_secs(10))?;
+            if !running(&self.phoenix)?.is_empty() {
+                return self.restart(Action::Restart);
+            }
         }
         self.start(pid)
     }
@@ -524,7 +530,7 @@ async fn follow(file: PathBuf, switches: Switches, level: LogLevel) {
         if now.is_some() && now != last {
             match config::load(&file).and_then(|config| {
                 let plugins =
-                    pawcord_plugins::all(&config.plugins, None).map_err(|error| anyhow!(error))?;
+                    pawcord_builtin::all(&config.plugins, None).map_err(|error| anyhow!(error))?;
                 Ok((plugins, config.general.debug))
             }) {
                 Ok((plugins, debug)) => {

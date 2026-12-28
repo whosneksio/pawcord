@@ -10,7 +10,7 @@ use http::{HeaderMap, HeaderValue, Method, header};
 use pawcord_plugin_api::{
     ApiRequest, DispatchEvent, EventInjector, InjectError, Plugin, PluginContext, Value,
 };
-use pawcord_user_plugins::{Status, UserPlugins};
+use pawcord_scripting::{Status, UserPlugins};
 
 pub struct Folder(pub PathBuf);
 
@@ -63,7 +63,7 @@ impl Folder {
         let configs = all
             .remove("user-plugins")
             .map(|table| table.try_into().unwrap());
-        pawcord_user_plugins::load(
+        pawcord_scripting::load(
             &self.0,
             &configs.unwrap_or_default(),
             all_unsafe.unwrap_or_default(),

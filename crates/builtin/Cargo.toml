@@ -1,5 +1,5 @@
 [package]
-name = "pawcord-plugins"
+name = "pawcord-builtin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

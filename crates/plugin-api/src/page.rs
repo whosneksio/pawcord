@@ -80,10 +80,12 @@ pub enum Action {
     ResumeNormal,
     /// Restarts Phoenix in Safe Mode.
     SafeMode,
+    /// Opens the user's own colours, see [`crate::css`].
+    OpenQuickCss,
 }
 
 impl Action {
-    pub const ALL: [(Self, &'static str); 8] = [
+    pub const ALL: [(Self, &'static str); 9] = [
         (Self::Restart, "restart"),
         (Self::OpenConfig, "open-config"),
         (Self::OpenPlugins, "open-plugins"),
@@ -92,6 +94,7 @@ impl Action {
         (Self::ResetConfig, "reset-config"),
         (Self::ResumeNormal, "resume-normal"),
         (Self::SafeMode, "safe-mode"),
+        (Self::OpenQuickCss, "open-quick-css"),
     ];
 
     fn word(self) -> &'static str {

@@ -6,6 +6,8 @@ use std::ops::Range;
 
 use serde::{Deserialize, Deserializer, de};
 
+use crate::css::Scheme;
+
 /// The part of the config file that both the launcher and the payload read.
 pub const CONFIG_FILE: &str = "config.toml";
 
@@ -20,7 +22,8 @@ const BRAND_LIGHTNESS: f32 = 0.647;
 pub struct Colour(pub [u8; 4]);
 
 impl Colour {
-    fn parse(text: &str) -> Option<Self> {
+    /// From `#rrggbb` or `#rrggbbaa`.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let digits = text.strip_prefix('#')?;
         if !digits.is_ascii() || !matches!(digits.len(), 6 | 8) {
             return None;
@@ -59,7 +62,7 @@ impl Colour {
         (hue * 60.0, saturation, light)
     }
 
-    fn from_hsl(hue: f32, saturation: f32, light: f32, alpha: u8) -> Self {
+    pub(crate) fn from_hsl(hue: f32, saturation: f32, light: f32, alpha: u8) -> Self {
         let (saturation, light) = (saturation.clamp(0.0, 1.0), light.clamp(0.0, 1.0));
         let part = |n: f32| {
             let k = (n + hue / 30.0).rem_euclid(12.0);
@@ -119,6 +122,16 @@ pub struct Theme {
     pub brightness: Option<f32>,
     /// Single colours, by Phoenix's names. They go over everything else.
     pub colors: BTreeMap<String, Colour>,
+    /// Whether `quick.css` goes over all this. Not for [`Theme::recolour`]: it works while Phoenix runs.
+    pub quick_css: bool,
+}
+
+/// One of Phoenix's themes, with its colours in the order of their names, which is also their order in
+/// Phoenix's memory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Palette {
+    pub scheme: Scheme,
+    pub colours: Vec<(String, Colour)>,
 }
 
 /// What to write over the JSON, and how that went.
@@ -173,12 +186,21 @@ impl Theme {
             accent: self.accent.or(accent.map(colour)),
             brightness: self.brightness.or(Some(brightness)),
             colors: self.colors.clone(),
+            quick_css: false,
+        }
+    }
+
+    /// Without the part that Phoenix needs no restart for.
+    pub fn before_start(&self) -> Self {
+        Self {
+            quick_css: false,
+            ..self.clone()
         }
     }
 
     /// `text` may go on after the end of the JSON.
     pub fn recolour(&self, text: &str) -> Result<Recolouring, serde_json::Error> {
-        let theme = self.with_preset();
+        let theme = self.before_start().with_preset();
         let mut result = Recolouring::default();
         if theme == Self::default() {
             return Ok(result);
@@ -248,6 +270,30 @@ impl Theme {
         }
         Colour::from_hsl(new.0, new.1, new.2, alpha)
     }
+}
+
+/// All themes in the JSON. `text` may go on after its end.
+pub fn palettes(text: &str) -> Result<Vec<Palette>, serde_json::Error> {
+    let file = File::deserialize(&mut serde_json::Deserializer::from_str(text))?;
+    let palette = |theme: PhoenixTheme| {
+        let colour = |(name, value): (&str, &str)| match Colour::parse(value) {
+            Some(colour) => Ok((name.to_owned(), colour)),
+            None => Err(de::Error::custom(format!("{name} is {value:?}, no colour"))),
+        };
+        Ok(Palette {
+            scheme: if theme.mode == "light" {
+                Scheme::Light
+            } else {
+                Scheme::Dark
+            },
+            colours: theme
+                .colors
+                .into_iter()
+                .map(colour)
+                .collect::<Result<_, _>>()?,
+        })
+    };
+    file.themes.into_iter().map(palette).collect()
 }
 
 /// The text from its first brace on. `around` is a part of the program with [`MARKER`] in it.
@@ -345,6 +391,29 @@ mod tests {
             text.contains(r##""background-base-lower": "#000000ff""##),
             "{text}"
         );
+    }
+
+    #[test]
+    fn quick_css_is_nothing_for_the_start() {
+        assert_eq!(recoloured("[theme]\nquick_css = true").0, JSON);
+        let theme = Theme::from_config("[theme]\nquick_css = true").unwrap();
+        assert!(theme.quick_css && theme.before_start() == Theme::default());
+    }
+
+    #[test]
+    fn palettes_are_sorted() {
+        let palettes = palettes(&format!("{JSON} and more")).unwrap();
+        let schemes: Vec<_> = palettes.iter().map(|palette| palette.scheme).collect();
+        assert_eq!(schemes, [Scheme::Dark, Scheme::Light]);
+        assert!(palettes[0].colours.is_sorted_by_key(|(name, _)| name));
+        assert_eq!(
+            palettes[1].colours,
+            [(
+                "background-base-lower".to_owned(),
+                Colour([0xfb, 0xfb, 0xfb, 0xff])
+            )]
+        );
+        assert!(super::palettes(&JSON.replace("#000000ff", "red")).is_err());
     }
 
     #[test]

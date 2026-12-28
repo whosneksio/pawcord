@@ -20,7 +20,7 @@ use std::mem::MaybeUninit;
 use std::ptr::{NonNull, null_mut};
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use pawcord_hooks::{Detour, HookGuard, Resolved, Strategy, Target};
 use pawcord_scanner::{Fingerprint, PeImage, Rva, Tolerance};
@@ -214,6 +214,17 @@ pub unsafe fn prepare(image: &PeImage, resolved: &Resolved) {
 }
 
 /// To be called once it is known whether both the page and this went in.
+/// The view with the list, once our rows were in it.
+static SETTINGS: AtomicU64 = AtomicU64::new(0);
+
+/// For a click on the page that opens another tab, so that the list lights its row.
+pub fn settings_view() -> Option<[u32; 2]> {
+    match SETTINGS.load(Ordering::Relaxed) {
+        0 => None,
+        view => Some([view as u32, (view >> 32) as u32]),
+    }
+}
+
 pub fn turn_on() {
     ON.store(true, Ordering::Relaxed);
 }
@@ -350,6 +361,12 @@ impl Plan {
                 closure: UnsafeCell::new(taken.cast::<Closure>().read()),
                 table: (*row).table,
             });
+            let settings = taken.cast::<u8>().add(SETTINGS_VIEW).cast::<[u32; 2]>();
+            let [index, version] = settings.read();
+            SETTINGS.store(
+                u64::from(index) | u64::from(version) << 32,
+                Ordering::Relaxed,
+            );
             // The box of the closure is used again, by one of the rows.
             let mut own_box = Some(taken);
             let mut click = |tab| {

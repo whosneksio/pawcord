@@ -17,16 +17,16 @@ use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use pawcord_hooks::{Detour, HookGuard, Resolved, Strategy, Target};
 use pawcord_plugin_api::page::Action;
-use pawcord_scanner::{Fingerprint, PeImage, Rva, Tolerance};
+use pawcord_scanner::{Fingerprint, PeImage, Rva, Scanner, Tolerance};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 
 use crate::switches::Switches;
-use crate::tabs::{Act, Block, Button, Content, End, FIRST, Report, Row, Tab, View};
+use crate::tabs::{Act, Block, Button, COLUMNS, Content, End, FIRST, Report, Row, Tab, View};
 use crate::{native, sidebar};
 
 pub const FEATURE: &str = "pawcord page in the settings";
@@ -90,6 +90,42 @@ impl Text {
     pub fn is_shared(&self) -> bool {
         self.kind as u8 == Self::SHARED
     }
+
+    /// What it says. A short text stands in here itself, right after the kind, which is then its length.
+    ///
+    /// # Safety
+    /// It must be one that Phoenix has made and not dropped yet.
+    pub unsafe fn read(&self) -> String {
+        let kind = self.kind as u8;
+        let (start, len) = if usize::from(kind) < Self::STATIC {
+            let start = (&raw const *self).cast::<u8>().wrapping_add(1);
+            (start, usize::from(kind))
+        } else if self.is_shared() {
+            let counts = size_of::<[usize; 2]>();
+            (self.start.wrapping_add(counts), self.len)
+        } else {
+            (self.start, self.len)
+        };
+        // SAFETY: the caller's promise.
+        let bytes = unsafe { std::slice::from_raw_parts(start, len) };
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    /// Counts one use less, as a drop would. Whether that was the last, so that its memory has to be freed.
+    ///
+    /// # Safety
+    /// As [`Self::read`], and nobody may use it afterwards.
+    pub unsafe fn give_back(&self) -> bool {
+        if !self.is_shared() {
+            return false;
+        }
+        let counts = self.start.cast_mut().cast::<usize>();
+        // SAFETY: the caller's promise. A shared text starts with its two counts.
+        unsafe {
+            AtomicUsize::from_ptr(counts).fetch_sub(1, Ordering::AcqRel) == 1
+                && AtomicUsize::from_ptr(counts.add(1)).fetch_sub(1, Ordering::AcqRel) == 1
+        }
+    }
 }
 
 /// What a switch row has besides its name.
@@ -138,9 +174,87 @@ struct RawButton([u8; 0x260]);
 
 /// In it: 0 for one that stands out, 1 for a quiet one.
 const BUTTON_LOOK: usize = 0x25d;
+/// In it: the number of the icon before the text, or 0xffff.
+const BUTTON_ICON: usize = 0x23a;
+
+/// Phoenix's text styles, for [`Parts::note`].
+const SMALL: u16 = 0x0f;
+const HEADING: u16 = 8;
 
 /// The colour of a note that is its value, as 0xRRGGBBAA.
 const OWN_COLOUR: u32 = 10;
+
+/// Where an element's style has what [`Parts::style`] changes. `ui_flex`, `ui_column` and `ui_gap` write to places
+/// between and behind these, so an update that moves them is noticed.
+mod style {
+    /// Four pairs of a kind, where 0 is pixels, and a number.
+    pub const CORNERS: usize = 0x130;
+    /// A kind, where 0 is one plain colour, and that colour: hue, saturation, lightness and opacity.
+    pub const BACKGROUND: usize = 0x150;
+    pub const TOP: usize = 0x1c8;
+    pub const RIGHT: usize = 0x1d0;
+    pub const LEFT: usize = 0x1e0;
+    pub const WIDTH: usize = 0x1e8;
+    pub const HEIGHT: usize = 0x1f0;
+    pub const LEAST_WIDTH: usize = 0x1f8;
+    /// 1 for an element that takes no room and lies over what is around it.
+    pub const POSITION: usize = 0x275;
+}
+
+/// A length in a style: its kind and a number.
+#[derive(Clone, Copy)]
+enum Length {
+    Pixels(f32),
+    /// Of the element around it.
+    Part(f32),
+}
+
+impl Length {
+    fn raw(self) -> [u32; 2] {
+        match self {
+            Self::Pixels(pixels) => [0, pixels.to_bits()],
+            Self::Part(part) => [2, part.to_bits()],
+        }
+    }
+}
+
+/// Hue, saturation, lightness and opacity, each from 0 to 1, of 0xRRGGBB.
+fn hsla(colour: u32) -> [f32; 4] {
+    let [_, red, green, blue] = colour.to_be_bytes().map(|part| f32::from(part) / 255.0);
+    let (most, least) = (red.max(green).max(blue), red.min(green).min(blue));
+    let (sum, range) = (most + least, most - least);
+    if range == 0.0 {
+        return [0.0, 0.0, most, 1.0];
+    }
+    let sixths = if most == red {
+        ((green - blue) / range).rem_euclid(6.0)
+    } else if most == green {
+        (blue - red) / range + 2.0
+    } else {
+        (red - green) / range + 4.0
+    };
+    let saturation = range / (1.0 - (sum - 1.0).abs());
+    [sixths / 6.0, saturation, sum / 2.0, 1.0]
+}
+
+const BANNER: u32 = 0x4f46c8;
+const BANNER_HEIGHT: f32 = 120.0;
+/// Tracks across the banner: from the right, from the top, size and colour. They get closer.
+const PAWS: [(f32, f32, f32, u32); 4] = [
+    (222.0, 66.0, 0.8, 0x5a51d0),
+    (164.0, 20.0, 0.95, 0x6259d6),
+    (100.0, 60.0, 1.1, 0x6c64de),
+    (30.0, 18.0, 1.3, 0x7a72e8),
+];
+/// The boxes of a paw: left, top, width, height and how round.
+const PAW: [[f32; 5]; 5] = [
+    [8.0, 17.0, 27.0, 20.0, 10.0],
+    [0.0, 10.0, 9.0, 13.0, 4.5],
+    [10.0, 0.0, 10.0, 14.0, 5.0],
+    [23.0, 0.0, 10.0, 14.0, 5.0],
+    [34.0, 10.0, 9.0, 13.0, 4.5],
+];
+const PAW_SIZE: [f32; 2] = [43.0, 37.0];
 
 type Allowed = unsafe extern "C-unwind" fn(u8, u64) -> bool;
 type Name = unsafe extern "C-unwind" fn(*mut Text, u8) -> *mut Text;
@@ -204,6 +318,9 @@ struct Parts {
     button_row: unsafe extern "C-unwind" fn(*const Text, *const Text, Node, *const u8) -> Node,
     /// Takes a `Vec` of rows: capacity, address and length.
     group: unsafe extern "C-unwind" fn(*const [usize; 3]) -> Node,
+    /// The style of the element at this place, to be changed. May put another element there. Without it,
+    /// the page has no banner and no grid.
+    style: Option<unsafe extern "C-unwind" fn(*mut Node) -> *mut u8>,
     allocate: unsafe extern "C-unwind" fn(usize, usize) -> *mut c_void,
     redraw: unsafe extern "C-unwind" fn(*mut c_void, u32, u32),
     /// What Phoenix's `dyn Any` knows about a [`Message`].
@@ -229,6 +346,21 @@ const RENDER_PRINT: Fingerprint = Fingerprint {
 
 /// Where in the function that gives a button its message the type of the message is loaded.
 const MESSAGE_TYPE_AT: u32 = 0x91;
+
+/// Where `ui_gap` calls the function for the style of an element, and what that is. It has a copy and no caller
+/// that is there once, so it can't be a [`Target`].
+const STYLE_CALL_AT: u32 = 0x24;
+const STYLE_PRINT: Fingerprint = Fingerprint {
+    size: 0x7d,
+    hash: 0x9ad0_46c3_0cfe_fee6,
+};
+
+pub fn find_style(image: &PeImage, gap: Rva) -> Option<Rva> {
+    let scanner = Scanner::new(image);
+    let at = scanner.call_target(Rva(gap.0 + STYLE_CALL_AT)).ok()?;
+    let function = image.function_containing(at)?;
+    (function.start == at && scanner.fingerprint(function) == Ok(STYLE_PRINT)).then_some(at)
+}
 
 pub fn targets() -> Vec<Target> {
     let target = |id, strategy, size, hash, detour| Target {
@@ -376,6 +508,10 @@ impl Parts {
         let at = |id| resolved.get(id).copied();
         let load = Rva(at("ui_button_message")?.0 + MESSAGE_TYPE_AT);
         let message_type = loaded_address(image, load)?;
+        let style = find_style(image, at("ui_gap")?);
+        if style.is_none() {
+            tracing::warn!("no way to an element's style: the page has no banner and no grid");
+        }
         // SAFETY: each has the fingerprint of the function that its type here was read from.
         unsafe {
             Some(Self {
@@ -396,6 +532,7 @@ impl Parts {
                 button_node: function(image, at("ui_button_node")?),
                 button_row: function(image, at("ui_button_row")?),
                 group: function(image, at("ui_group")?),
+                style: style.map(|at| function(image, at)),
                 allocate: function(image, at("allocate")?),
                 redraw: function(image, at("app_redraw")?),
                 message_type: image.address(message_type).cast(),
@@ -470,6 +607,22 @@ impl Parts {
         }
     }
 
+    /// A text in a style of Phoenix's and a colour of ours, 0xRRGGBB.
+    ///
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn coloured(
+        &self,
+        style: u16,
+        text: &'static str,
+        colour: u32,
+        colours: *const u8,
+    ) -> Node {
+        let opaque = colour << 8 | 0xff;
+        // SAFETY: the text is a constant, and Phoenix has both styles on its own settings pages.
+        unsafe { (self.note)(style, OWN_COLOUR, opaque, &Text::new(text), colours) }
+    }
+
     /// Next to each other. A row puts what is at its end into another element, so it takes any.
     ///
     /// # Safety
@@ -482,10 +635,7 @@ impl Parts {
                 let node = match end {
                     End::Button(button) => self.button(button, colours),
                     End::Text(text) => (self.text)(&Text::new(text), colours),
-                    End::Swatch(colour) => {
-                        let opaque = colour << 8 | 0xff;
-                        (self.note)(0x0f, OWN_COLOUR, opaque, &Text::new("■"), colours)
-                    }
+                    End::Swatch(colour) => self.coloured(SMALL, "■", *colour, colours),
                 };
                 line = (self.add)(line, node);
             }
@@ -505,6 +655,10 @@ impl Parts {
             (self.button)(plain.as_mut_ptr(), id.as_ptr(), id.len(), &label);
             let look = plain.as_mut_ptr().cast::<u8>().add(BUTTON_LOOK);
             look.write((!button.primary).into());
+            if let Some(icon) = button.icon {
+                let place = plain.as_mut_ptr().cast::<u8>().add(BUTTON_ICON);
+                place.cast::<u16>().write(icon);
+            }
             (self.button_message)(ready.as_mut_ptr(), plain.as_mut_ptr(), button.message);
             (self.button_node)(ready.as_mut_ptr(), colours)
         }
@@ -535,7 +689,7 @@ impl Parts {
                 spoken_name: Text::NONE,
                 note,
                 unused: 0,
-                note_node: (self.note)(0x0f, 2, 0, &note, colours),
+                note_node: (self.note)(SMALL, 2, 0, &note, colours),
                 badge: [0; 2],
                 icon: 0xffff,
             };
@@ -560,6 +714,9 @@ impl Parts {
             match block {
                 Block::Title(text) => (self.title)(&Text::new(text), colours),
                 Block::Text(text) => (self.text)(&Text::new(text), colours),
+                Block::Note(tone, text) => self.coloured(SMALL, text, tone.colour(), colours),
+                Block::Banner(title, about) => self.banner(title, about, colours),
+                Block::Grid(buttons) => self.grid(buttons, colours),
                 Block::Buttons(buttons) => {
                     let mut line = (self.gap)((self.flex)((self.node)()), (self.pixels)(8));
                     for button in buttons {
@@ -578,6 +735,132 @@ impl Parts {
                     (self.group)(&[rows.len(), list.addr(), rows.len()])
                 }
             }
+        }
+    }
+
+    /// Writes these lengths into the style of an element, if that can be done.
+    ///
+    /// # Safety
+    /// As [`Self::row`]. The places must be those of lengths, from [`style`].
+    unsafe fn sized(&self, mut node: Node, lengths: &[(usize, Length)]) -> Node {
+        if let Some(style) = self.style {
+            // SAFETY: the caller's promise. The style is this element's alone until the next call.
+            unsafe {
+                let style = style(&mut node);
+                for (place, length) in lengths {
+                    style.add(*place).cast::<[u32; 2]>().write(length.raw());
+                }
+            }
+        }
+        node
+    }
+
+    /// Fills an element with a colour, 0xRRGGBB, and makes its corners round.
+    ///
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn filled(&self, node: Node, colour: u32, round: f32) -> Node {
+        let corners: [_; 4] =
+            std::array::from_fn(|corner| (style::CORNERS + 8 * corner, Length::Pixels(round)));
+        // SAFETY: as in `sized`. The background is plain numbers, so nothing has to be dropped before.
+        unsafe {
+            let mut node = self.sized(node, &corners);
+            if let Some(style) = self.style {
+                let background = style(&mut node).add(style::BACKGROUND);
+                background.cast::<[u64; 9]>().write([0; 9]);
+                background.add(8).cast::<[f32; 4]>().write(hsla(colour));
+            }
+            node
+        }
+    }
+
+    /// Lies over the element around it, at these lengths.
+    ///
+    /// # Safety
+    /// As [`Self::sized`].
+    unsafe fn placed(&self, node: Node, lengths: &[(usize, Length)]) -> Node {
+        // SAFETY: passed on, and the position is a byte of its own.
+        unsafe {
+            let mut node = self.sized(node, lengths);
+            if let Some(style) = self.style {
+                style(&mut node).add(style::POSITION).write(1);
+            }
+            node
+        }
+    }
+
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn banner(&self, title: &'static str, about: &'static str, colours: *const u8) -> Node {
+        // SAFETY: as above. The lengths are where `style` says.
+        unsafe {
+            if self.style.is_none() {
+                let node = (self.add)(self.stack(8), (self.title)(&Text::new(title), colours));
+                return (self.add)(node, (self.text)(&Text::new(about), colours));
+            }
+            // The size that the user has set for the app.
+            let zoom = (self.pixels)(1);
+            let pixels = |length: f32| Length::Pixels(length * zoom);
+            let size = [
+                (style::WIDTH, Length::Part(1.0)),
+                (style::HEIGHT, pixels(BANNER_HEIGHT)),
+            ];
+            let mut banner = self.filled((self.node)(), BANNER, 8.0 * zoom);
+            banner = self.sized(banner, &size);
+            for (right, top, scale, colour) in PAWS {
+                let at = [
+                    (style::RIGHT, pixels(right)),
+                    (style::TOP, pixels(top)),
+                    (style::WIDTH, pixels(PAW_SIZE[0] * scale)),
+                    (style::HEIGHT, pixels(PAW_SIZE[1] * scale)),
+                ];
+                let mut paw = self.placed((self.node)(), &at);
+                for [left, top, width, height, round] in PAW {
+                    let part = self.filled((self.node)(), colour, round * scale * zoom);
+                    let at = [
+                        (style::LEFT, pixels(left * scale)),
+                        (style::TOP, pixels(top * scale)),
+                        (style::WIDTH, pixels(width * scale)),
+                        (style::HEIGHT, pixels(height * scale)),
+                    ];
+                    paw = (self.add)(paw, self.placed(part, &at));
+                }
+                banner = (self.add)(banner, paw);
+            }
+            // Last, so that they are over the paws.
+            let mut texts = self.stack(4);
+            texts = (self.add)(texts, self.coloured(HEADING, title, 0xffffff, colours));
+            texts = (self.add)(texts, self.coloured(SMALL, about, 0xe4e2ff, colours));
+            let at = [(style::LEFT, pixels(24.0)), (style::TOP, pixels(34.0))];
+            (self.add)(banner, self.placed(texts, &at))
+        }
+    }
+
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn grid(&self, buttons: &[Button], colours: *const u8) -> Node {
+        // SAFETY: as for a line of buttons, and the lengths are where `style` says.
+        unsafe {
+            let mut grid = self.stack(8);
+            for buttons in buttons.chunks(COLUMNS) {
+                let mut line = (self.gap)((self.flex)((self.node)()), (self.pixels)(8));
+                // They shrink alike to make room for the gaps. A line that is not full gets empty ones.
+                let width = [
+                    (style::WIDTH, Length::Part(1.0 / COLUMNS as f32)),
+                    (style::LEAST_WIDTH, Length::Pixels(0.0)),
+                ];
+                for place in 0..COLUMNS {
+                    let mut cell = self.sized((self.column)((self.flex)((self.node)())), &width);
+                    if let Some(button) = buttons.get(place) {
+                        let full = [(style::WIDTH, Length::Part(1.0))];
+                        let button = self.sized(self.button(button, colours), &full);
+                        cell = (self.add)(cell, button);
+                    }
+                    line = (self.add)(line, cell);
+                }
+                grid = (self.add)(grid, line);
+            }
+            grid
         }
     }
 
@@ -667,7 +950,8 @@ fn content() -> Option<Content> {
         view.tab?
     };
     let mut shown = SHOWN.get()?.lock().unwrap_or_else(|e| e.into_inner());
-    let known = shown.switches.known();
+    let mut known = shown.switches.known();
+    known.quick = crate::quick::shown();
     let nothing = Report::default();
     let report = native::REPORT.get().unwrap_or(&nothing);
     let content = Content::new(tab, &view, &known, report, alone);
@@ -675,15 +959,16 @@ fn content() -> Option<Content> {
     Some(content)
 }
 
-/// Does what the click with this message is for. `None` if it isn't one of ours.
-fn carry_out(message: u8) -> Option<()> {
+/// Does what the click with this message is for. `None` if it isn't one of ours. Says whether to open the editor,
+/// for which Phoenix's functions are needed.
+fn carry_out(message: u8) -> Option<bool> {
     let place = usize::from(message.checked_sub(FIRST)?);
     let mut shown = SHOWN.get()?.lock().unwrap_or_else(|e| e.into_inner());
     let act = *shown.acts.get(place)?;
     let mut view = view();
-    view.asked = matches!(act, Act::AskReset | Act::AskDefaults);
+    view.asked = matches!(act, Act::AskReset | Act::AskRestart | Act::AskDefaults);
     match act {
-        Act::AskReset | Act::AskDefaults => {}
+        Act::AskReset | Act::AskRestart | Act::AskDefaults => {}
         Act::Configure(plugin) => view.plugin = plugin,
         Act::Turn(place, turn) => {
             if let Err(error) = shown.switches.turn(place, turn) {
@@ -701,6 +986,8 @@ fn carry_out(message: u8) -> Option<()> {
             }
             ask(Action::OpenConfig, &shown.folder);
         }
+        // Below.
+        Act::EditCss => {}
         Act::TestToast => crate::toasts::test(),
         Act::Open(tab) => view.open(Some(tab)),
         Act::Show(filter) => view.filter = filter,
@@ -714,10 +1001,10 @@ fn carry_out(message: u8) -> Option<()> {
             ask(action, &shown.folder);
         }
     }
-    Some(())
+    Some(act == Act::EditCss)
 }
 
-fn ask(action: Action, folder: &Path) {
+pub fn ask(action: Action, folder: &Path) {
     if !matches!(
         action,
         Action::Restart | Action::ResetConfig | Action::ResumeNormal
@@ -800,15 +1087,78 @@ unsafe extern "C-unwind" fn render(page: *const c_void, context: *const Context)
 /// As [`allowed`].
 unsafe extern "C-unwind" fn message(phase: u8, click: *const Click) -> usize {
     // SAFETY: the caller's argument, which has these fields.
-    let (app, page, sent) = unsafe { ((*click).app, (*click).page, (*click).message) };
+    let (window, app, page, sent) = unsafe {
+        let click = &*click;
+        (click.window, click.app, click.page, click.message)
+    };
     if sent >= FIRST {
-        GUARD.run(|| carry_out(sent));
-        // SAFETY: the app that sends the click, and the numbers of the view that it goes to.
-        unsafe { redraw(app, *page) };
+        let edit = GUARD.run(|| carry_out(sent)).flatten();
+        // SAFETY: the app and the window that send the click, and the numbers of the view that it goes to, or of
+        // the one around it.
+        unsafe {
+            if edit == Some(true) {
+                crate::editor::open(window, app);
+            }
+            redraw(app, sidebar::settings_view().unwrap_or(*page));
+        }
         return 0; // No error. Phoenix knows no such message.
     }
     // SAFETY: as in `allowed`.
     let original: Handler = unsafe { std::mem::transmute(MESSAGE.load(Ordering::Acquire)) };
     // SAFETY: the caller's own arguments.
     unsafe { original(phase, click) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_are_turned_into_hue_saturation_and_lightness() {
+        for (colour, expected) in [
+            (0xffffff, [0.0, 0.0, 1.0, 1.0]),
+            (0x000000, [0.0, 0.0, 0.0, 1.0]),
+            (0xff0000, [0.0, 1.0, 0.5, 1.0]),
+            (0x00ff00, [1.0 / 3.0, 1.0, 0.5, 1.0]),
+            (0x000080, [2.0 / 3.0, 1.0, 0.251, 1.0]),
+            (0xff00ff, [5.0 / 6.0, 1.0, 0.5, 1.0]),
+        ] {
+            let got = hsla(colour);
+            let close = got.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.001);
+            assert!(close, "{colour:06x}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn texts_of_every_kind_are_read() {
+        let mut short = Text::new("");
+        let place = (&raw mut short).cast::<u8>();
+        // SAFETY: all of these are whole texts, laid out as Phoenix's.
+        unsafe {
+            place.write(3);
+            place.add(1).copy_from_nonoverlapping(b"abc".as_ptr(), 3);
+            assert_eq!((short.read().as_str(), short.give_back()), ("abc", false));
+            assert_eq!(Text::new("constant").read(), "constant");
+
+            let mut memory = [0_usize; 8];
+            let shared = Text::shared("shared ż", memory.as_mut_ptr().cast());
+            memory[0] = 2;
+            let shared = Text {
+                start: memory.as_ptr().cast(),
+                ..shared
+            };
+            assert_eq!(shared.read(), "shared ż");
+            assert!(!shared.give_back() && shared.give_back());
+        }
+    }
+
+    #[test]
+    fn the_paws_stay_in_the_banner() {
+        for (right, top, scale, _) in PAWS {
+            assert!(right >= 0.0 && top + PAW_SIZE[1] * scale <= BANNER_HEIGHT);
+        }
+        for [left, top, width, height, _] in PAW {
+            assert!(left + width <= PAW_SIZE[0] && top + height <= PAW_SIZE[1]);
+        }
+    }
 }

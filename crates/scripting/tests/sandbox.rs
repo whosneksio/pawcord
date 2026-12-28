@@ -8,7 +8,7 @@ use common::{Bench, Folder, event, request};
 use http::{Method, header};
 use pawcord_plugin_api::toast::{Level, Toast};
 use pawcord_plugin_api::{ClientOp, GatewayAction, HttpAction, Plugin};
-use pawcord_user_plugins::Status;
+use pawcord_scripting::Status;
 use serde_json::json;
 
 const EVENTS: &str = "[interests]\nevents = ['E']";

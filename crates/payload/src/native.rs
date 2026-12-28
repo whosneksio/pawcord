@@ -32,6 +32,8 @@ fn plan() -> ResolutionPlan {
     targets.extend(crate::page::targets());
     targets.extend(crate::sidebar::targets());
     targets.extend(crate::toasts::targets());
+    targets.extend(crate::quick::targets());
+    targets.extend(crate::editor::targets());
     ResolutionPlan::new(targets).with_shapes(SHAPES)
 }
 
@@ -89,6 +91,8 @@ pub fn start(
         crate::page::prepare(image, &resolved, folder);
         crate::sidebar::prepare(image, &resolved);
         crate::toasts::prepare(image, &resolved);
+        crate::quick::prepare(image, &resolved);
+        crate::editor::prepare(image, &resolved);
     }
     // SAFETY: just resolved in this image, and `plan` pairs each target with a detour made for it.
     let report = unsafe { plan.install(image, &resolved) };
@@ -123,6 +127,13 @@ pub fn start(
     }
     if is_on(crate::toasts::FEATURE) {
         crate::toasts::turn_on(folder);
+        // Quick CSS comes to the UI thread through the hook for toasts.
+        if is_on(crate::quick::FEATURE) {
+            crate::quick::turn_on(folder);
+            if is_on(crate::page::FEATURE) && is_on(crate::editor::FEATURE) {
+                crate::editor::turn_on();
+            }
+        }
     }
     parts.extend(report.features_on.iter().map(|name| Part {
         name,
@@ -184,7 +195,7 @@ fn search(
 ) -> (Resolved, bool) {
     let started = Instant::now();
     let plan = plan();
-    let mut found = plan.search(&Scanner::with_deadline(image, started + limit));
+    let mut found = plan.search_except(&Scanner::with_deadline(image, started + limit), &known);
     found.extend(known);
     let cut_short = found.len() < plan.len() && started.elapsed() >= limit;
     if let Err(error) = cache.write(&found, !cut_short) {
@@ -213,12 +224,26 @@ mod tests {
             .into_iter()
             .chain(crate::page::targets())
             .chain(crate::sidebar::targets())
-            .chain(crate::toasts::targets());
+            .chain(crate::toasts::targets())
+            .chain(crate::quick::targets())
+            .chain(crate::editor::targets());
         let lost: Vec<_> = all
             .map(|t| t.id)
             .filter(|id| !found.contains_key(id))
             .collect();
         assert!(lost.is_empty(), "{lost:?}");
+        assert!(crate::page::find_style(&image, found["ui_gap"]).is_some());
+        assert_eq!(crate::quick::own_palettes(&image).unwrap().len(), 4);
+        // What is known already is not searched for again.
+        assert!(
+            plan()
+                .search_except(&Scanner::new(&image), &found)
+                .is_empty()
+        );
+        let mut known = found.clone();
+        let one = known.remove("quick_table").unwrap();
+        let rest = plan().search_except(&Scanner::new(&image), &known);
+        assert_eq!(rest.into_iter().collect::<Vec<_>>(), [("quick_table", one)]);
         // The next start takes them from the cache.
         let cached = found
             .iter()

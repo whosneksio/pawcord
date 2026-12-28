@@ -1,5 +1,5 @@
 [package]
-name = "pawcord-user-plugins"
+name = "pawcord-scripting"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -25,7 +25,7 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-pawcord-plugins.workspace = true
+pawcord-builtin.workspace = true
 pawcord-proxy.workspace = true
 futures-util.workspace = true
 rcgen.workspace = true

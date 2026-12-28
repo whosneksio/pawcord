@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use pawcord_builtin::PluginConfigs;
 use pawcord_plugin_api::theme::Theme;
-use pawcord_plugins::PluginConfigs;
 use serde::Deserialize;
 
 /// Written when there is no file yet. It has to say the same as the defaults.
@@ -30,9 +30,9 @@ enabled = true
 # Keeps deleted messages and shows earlier versions of edited ones.
 [plugins.MessageLogger]
 enabled = true
-# Saves them for this many days, encrypted for your Windows account. Otherwise a restart forgets them. These are
-# messages that others have deleted, so think about whether you want that. Restart pawcord after a change.
-persist = false
+# Saves them for this many days, encrypted for your Windows account. With `false`, a restart forgets them. These
+# are messages that others have deleted, so think about whether you want that. Restart pawcord after a change.
+persist = true
 persist_days = 30
 
 # Reports the account as one that may use Phoenix.
@@ -45,6 +45,7 @@ enabled = false
 # tint = "#6b3a62"           # the hue of backgrounds and texts
 # accent = "#c45ca4"         # buttons and the like
 # brightness = 0.8           # of backgrounds: 1 as they are, 0 black
+# quick_css = true           # the colours in quick.css go over all these, without a restart
 
 # Single colours by Phoenix's own names.
 [theme.colors]
@@ -97,7 +98,7 @@ mod tests {
         assert!(!config.general.debug);
         assert!(!config.general.allow_unsafe_plugins);
         let names = |plugins| -> Vec<_> {
-            pawcord_plugins::all(plugins, None)
+            pawcord_builtin::all(plugins, None)
                 .unwrap()
                 .iter()
                 .map(|(plugin, on)| (plugin.name(), *on))

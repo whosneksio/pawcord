@@ -11,7 +11,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use pawcord_user_plugins::manifest::Manifest;
+use pawcord_scripting::manifest::Manifest;
 
 const HELP: &str = "\
 Gets a plugin from a Git repository. Needs git.
@@ -242,8 +242,8 @@ impl Found {
                 list.join(", ")
             }
         };
-        let routes = |routes: &[pawcord_user_plugins::manifest::WantedRoute]| {
-            let one = |route: &pawcord_user_plugins::manifest::WantedRoute| {
+        let routes = |routes: &[pawcord_scripting::manifest::WantedRoute]| {
+            let one = |route: &pawcord_scripting::manifest::WantedRoute| {
                 let method = route.method.as_deref().unwrap_or("any");
                 clean(&format!("{method} {}", route.path))
             };

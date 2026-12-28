@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::{Bench, Folder, event, request};
 use http::{HeaderValue, Method, header};
 use pawcord_plugin_api::{ClientOp, GatewayAction, HttpAction, Value};
-use pawcord_user_plugins::Status;
+use pawcord_scripting::Status;
 use serde_json::json;
 
 const APPROVED: &str = "[general]\nallow_unsafe_plugins = true\n\

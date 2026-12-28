@@ -9,9 +9,10 @@ Plugins and themes for **Discord Phoenix** (Discord's native `gpui` Windows clie
 
 - **NoTrack**: drops telemetry and tracking requests.
 - **SilentTyping**: suppresses outgoing typing indicators.
-- **MessageLogger**: keeps deleted messages in red and tracks edits (in-memory only).
+- **MessageLogger**: keeps deleted messages in red and tracks edits, also after a restart.
 - **PhoenixAccess**: spoofs the Phoenix feature flag (off by default; requires Phoenix restart).
 - **Themes**: dark theme recolouring in `.rdata` (`black`, `moss`, `plum`, `abyss`, `ember`, tint, accent, per-colour overrides).
+- **Quick CSS**: your own colours in `quick.css`, applied live in dark and light themes, with an editor inside Phoenix.
 - **Settings UI**: injected pawcord section inside Phoenix's settings (General, Plugins, Themes, Backup & Diagnostics).
 - **User plugins**: sandboxed JavaScript plugins running on QuickJS with hot reload.
 
@@ -55,7 +56,26 @@ preset = "plum"        # black, moss, plum, abyss, ember
 accent = "#ff7a59"
 ```
 
-Plugin switches and `debug` apply live; themes and `PhoenixAccess` require a Phoenix restart.
+Plugin switches, `debug` and `quick_css` apply live; other theme settings and `PhoenixAccess` require a Phoenix restart.
+
+### Quick CSS
+
+Turn on **Enable Quick CSS** under Themes in the settings (`quick_css = true` in `[theme]`), then use **Edit Quick CSS** there or any editor on `%LocalAppData%\pawcord\quick.css`:
+
+```css
+:root {
+    --my-accent: #c45ca4;
+    --background-brand: var(--my-accent);
+}
+.theme-dark {
+    --background-base-low: #16181d;
+}
+```
+
+- Only colours can be set, by Phoenix's own names. Selectors are `:root`, `.theme-dark` (also Darker and Midnight), `.theme-light` and `@media (prefers-color-scheme: dark | light)`, which follows Discord's theme.
+- Values are hex, `rgb()`, `hsl()`, `transparent` and `var(--name, fallback)`. The last rule wins.
+- A mistake is shown with its line and column, and the colours from before stay.
+- Gradient themes may keep some of their colours until Discord restarts.
 
 ## Architecture
 
@@ -109,8 +129,8 @@ Phoenix's binaries on disk and the Windows certificate store are never modified.
 | Unloading hooks / DLL | ❌ | Hooks and DLL stay resident for process lifetime |
 | Panic isolation | ✅ | `HookGuard` catches panics (`panic = "unwind"`), disables offending hook after first panic |
 | Dark theme recolouring | ✅ | Rewrites `.rdata` colour JSON before first read |
-| Light theme / live reload | ❌ | Dark themes only; requires Phoenix restart |
-| MessageLogger persistence | ✅ | Off by default; `persist = true` keeps deleted and edited messages for `persist_days` in `deleted-messages.bin`, encrypted with DPAPI |
+| Live colours, light theme (Quick CSS) | ✅ | Rewrites Phoenix's colour tables in memory; colours only, no layout or fonts |
+| MessageLogger persistence | ✅ | On by default; keeps deleted and edited messages for `persist_days` (30) in `deleted-messages.bin`, encrypted with DPAPI. `persist = false` turns it off |
 
 ### User Plugins (QuickJS Sandbox)
 
@@ -196,8 +216,8 @@ Restart `pawcord.exe` and enable it under Plugins in Phoenix's settings.
 | [`launcher`](crates/launcher) | `pawcord.exe`: config, DPAPI CA storage, process injection, Safe Mode, console, page IPC |
 | [`payload`](crates/payload) | `pawcord_payload.dll`: IAT hooks, respawn, `.rdata` theming, native inline hooks |
 | [`proxy`](crates/proxy) | HTTPS + gateway WebSocket proxy, recompression, plugin registry |
-| [`plugins`](crates/plugins) | Built-in Rust plugins (`NoTrack`, `SilentTyping`, `MessageLogger`, `PhoenixAccess`) |
-| [`user-plugins`](crates/user-plugins) | QuickJS runtime, manifest, sandbox, redaction, storage, `fetch`, hot reload |
+| [`builtin`](crates/builtin) | Built-in Rust plugins (`NoTrack`, `SilentTyping`, `MessageLogger`, `PhoenixAccess`) |
+| [`scripting`](crates/scripting) | QuickJS runtime, manifest, sandbox, redaction, storage, `fetch`, hot reload |
 | [`plugin-api`](crates/plugin-api) | Shared `Plugin` trait, `hosts`, bridge, page IPC, toasts, catalog, theme |
 | [`hooks`](crates/hooks) | IAT/MinHook inline hooks, `ResolutionPlan`, `OffsetCache`, `HookGuard`, injector |
 | [`scanner`](crates/scanner) | PE reader and signature/pattern/shape function finder |

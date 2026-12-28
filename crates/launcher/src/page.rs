@@ -4,15 +4,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
+use pawcord_plugin_api::css;
 use pawcord_plugin_api::page::{Action, BrokenPlugin, PageState, UserPluginInfo, replace};
 use pawcord_plugin_api::theme::CONFIG_FILE;
-use pawcord_user_plugins::{Status, UserPlugins};
+use pawcord_scripting::{Status, UserPlugins};
 use time::OffsetDateTime;
 
 use crate::config;
 
 pub fn state(plugins: &UserPlugins) -> PageState {
-    let info = |(id, manifest, status): (&str, &pawcord_user_plugins::manifest::Manifest, _)| {
+    let info = |(id, manifest, status): (&str, &pawcord_scripting::manifest::Manifest, _)| {
         let needs_unsafe_approval = matches!(status, Status::Blocked(_));
         let (settings, more) = plugins.settings(id);
         UserPluginInfo {
@@ -54,6 +55,8 @@ pub fn act(action: Action, data: &Path) -> Result<()> {
             open("explorer.exe", &folder)?;
         }
         Action::OpenLogs => open("explorer.exe", data)?,
+        // The Explorer opens it with the program that the user has for such files, or asks for one.
+        Action::OpenQuickCss => open("explorer.exe", &quick_css(data)?)?,
         Action::ExportConfig => {
             let copy = back_up(data)?;
             tracing::info!("the settings are copied to {}", copy.display());
@@ -66,6 +69,16 @@ pub fn act(action: Action, data: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The file with the user's own colours, made if it isn't there.
+fn quick_css(data: &Path) -> Result<PathBuf> {
+    let file = data.join(css::FILE);
+    if !file.exists() {
+        replace(&file, css::TEMPLATE.as_bytes())
+            .with_context(|| format!("could not write {}", file.display()))?;
+    }
+    Ok(file)
 }
 
 const BACKUPS: &str = "backups";
@@ -117,6 +130,18 @@ mod tests {
     }
 
     #[test]
+    fn quick_css_is_made_only_once() {
+        let data = std::env::temp_dir().join(format!("pawcord-css-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let file = quick_css(&data).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), css::TEMPLATE);
+        std::fs::write(&file, ":root { }").unwrap();
+        assert_eq!(quick_css(&data).unwrap(), file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), ":root { }");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
     fn plugins_with_a_mistake_are_listed_too() {
         let data = std::env::temp_dir().join(format!("pawcord-state-{}", std::process::id()));
         let good = data.join("plugins").join("good");
@@ -124,11 +149,7 @@ mod tests {
         std::fs::create_dir_all(data.join("plugins").join("bad")).unwrap();
         let manifest = "id = 'good'\nname = 'Good'\nversion = '1.2'\nauthor = 'me'\ndescription = 'does good'\nunsafe = true\n";
         std::fs::write(good.join("manifest.toml"), manifest).unwrap();
-        let state = state(&pawcord_user_plugins::load(
-            &data,
-            &Default::default(),
-            false,
-        ));
+        let state = state(&pawcord_scripting::load(&data, &Default::default(), false));
         std::fs::remove_dir_all(&data).unwrap();
         assert_eq!(state.plugins.len(), 1);
         assert_eq!(state.plugins[0].name, "Good");
@@ -150,7 +171,7 @@ mod tests {
         std::fs::write(folder.join("index.js"), "").unwrap();
         let config: config::Config =
             toml::from_str("[user-plugins.raw]\nenabled = true\n").unwrap();
-        let plugins = pawcord_user_plugins::load(
+        let plugins = pawcord_scripting::load(
             &data,
             &config.user_plugins,
             config.general.allow_unsafe_plugins,

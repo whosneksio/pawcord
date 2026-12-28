@@ -39,6 +39,8 @@ pub enum Switch {
     Preset(usize),
     /// Discord's own colours. Can only be turned on.
     NoPreset,
+    /// Whether `quick.css` counts.
+    QuickCss,
     Debug,
     /// Whether unsafe plugins may run. Each needs the user's word in `config.toml` too, for which there is
     /// no switch on purpose.
@@ -67,6 +69,7 @@ impl States {
             Switch::Mine(id) => self.mine.contains(id),
             Switch::Preset(place) => self.preset == Some(place),
             Switch::NoPreset => self.preset.is_none(),
+            Switch::QuickCss => self.theme.quick_css,
             Switch::Debug => self.debug,
             Switch::UnsafePlugins => self.unsafe_plugins,
         }
@@ -115,7 +118,8 @@ impl States {
         let differs = |(place, plugin): (usize, &PluginInfo)| {
             plugin.restart && self.plugins[place] != now.plugins[place]
         };
-        now.broken.is_none() && (self.theme != now.theme || PLUGINS.iter().enumerate().any(differs))
+        let theme = self.theme.before_start() != now.theme.before_start();
+        now.broken.is_none() && (theme || PLUGINS.iter().enumerate().any(differs))
     }
 }
 
@@ -153,6 +157,9 @@ fn with(text: &str, switch: Switch, on: bool) -> Result<String, SwitchError> {
         // Off is also what a click on the default does when that is on.
         Switch::Preset(_) | Switch::NoPreset => {
             table(file.as_table_mut(), "theme", false)?.remove("preset");
+        }
+        Switch::QuickCss => {
+            table(file.as_table_mut(), "theme", false)?.insert("quick_css", value(on));
         }
         Switch::Debug => {
             table(file.as_table_mut(), GENERAL, false)?.insert("debug", value(on));
@@ -221,6 +228,7 @@ pub struct Known {
     /// About the user's own plugins, from the launcher.
     pub page: PageState,
     pub restart: bool,
+    pub quick: crate::quick::Shown,
 }
 
 /// How long the page may show what it read before. It is drawn often.
@@ -260,6 +268,7 @@ impl Switches {
             restart: self.first.needs_restart(&states),
             states,
             page: page.unwrap_or_default(),
+            quick: Default::default(),
         };
         self.read = Some((Instant::now(), known.clone()));
         known
@@ -280,6 +289,16 @@ impl Switches {
         tracing::info!(?switch, on, "switched");
         Ok(())
     }
+}
+
+/// Has the user's own colours count, if they don't yet.
+pub fn turn_on_quick_css(file: &Path) -> Result<(), SwitchError> {
+    let text = std::fs::read_to_string(file)?;
+    if !States::of(&text)?.is_on(Switch::QuickCss) {
+        replace(file, with(&text, Switch::QuickCss, true)?.as_bytes())?;
+        tracing::info!("Quick CSS switched on");
+    }
+    Ok(())
 }
 
 impl Switches {
@@ -382,6 +401,10 @@ mod tests {
         let off = with(&on, Switch::Mine("my-one"), false).unwrap();
         assert!(!States::of(&off).unwrap().is_on(Switch::Mine("my-one")));
 
+        let quick = with(FILE, Switch::QuickCss, true).unwrap();
+        assert_eq!(quick, format!("{FILE}quick_css = true\n"));
+        assert!(States::of(&quick).unwrap().is_on(Switch::QuickCss));
+
         let debug = with(FILE, Switch::Debug, true).unwrap();
         assert!(States::of(&debug).unwrap().debug);
         assert!(!States::of(FILE).unwrap().unsafe_plugins);
@@ -407,6 +430,7 @@ mod tests {
         assert!(!after(Switch::Plugin(0), false));
         assert!(!after(Switch::Mine("a"), true));
         assert!(!after(Switch::Debug, true));
+        assert!(!after(Switch::QuickCss, true));
         assert!(after(Switch::Plugin(3), true));
         assert!(after(Switch::Preset(0), true));
         // Back as it was.

@@ -746,6 +746,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "pawcord-builtin"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "http",
+ "pawcord-plugin-api",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "pawcord-cert"
 version = "0.1.0"
 dependencies = [
@@ -774,13 +789,13 @@ name = "pawcord-launcher"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "pawcord-builtin",
  "pawcord-cert",
  "pawcord-hooks",
  "pawcord-payload",
  "pawcord-plugin-api",
- "pawcord-plugins",
  "pawcord-proxy",
- "pawcord-user-plugins",
+ "pawcord-scripting",
  "rustls",
  "rustls-platform-verifier",
  "serde",
@@ -831,21 +846,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pawcord-plugins"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "http",
- "pawcord-plugin-api",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "tracing",
-]
-
-[[package]]
 name = "pawcord-proxy"
 version = "0.1.0"
 dependencies = [
@@ -857,9 +857,9 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "pawcord-builtin",
  "pawcord-cert",
  "pawcord-plugin-api",
- "pawcord-plugins",
  "rustls",
  "rustls-platform-verifier",
  "serde",
@@ -885,7 +885,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pawcord-user-plugins"
+name = "pawcord-scripting"
 version = "0.1.0"
 dependencies = [
  "bytes",
@@ -894,9 +894,9 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "pawcord-builtin",
  "pawcord-cert",
  "pawcord-plugin-api",
- "pawcord-plugins",
  "pawcord-proxy",
  "rcgen",
  "rquickjs",

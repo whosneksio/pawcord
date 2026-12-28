@@ -17,7 +17,8 @@ Phoenix is still suspended. Order matters: `tls`, `net`, `respawn`, `theme::appl
   Without a detour, it is only called or read from.
 - Every hit, cached ones too, must match its fingerprint, or else its shape in `shapes.txt` as far as its `Tolerance`
   allows. A feature goes in only if all its required targets are found.
-- `Tolerance`: `Exact` for code whose stack frame or instructions we know places in (sidebar, `ui_button_message`);
+- `Tolerance`: `Exact` for code whose stack frame or instructions we know places in (sidebar, `ui_button_message`), and
+  for small functions of `quick.rs` and `editor.rs`, which have lookalikes;
   `SameLayout` (default) lets registers, stack frame and up to a fifth of the instructions change, but no structure
   offset or constant; `SameArguments` lets those change too, only for functions that get nothing whose layout we rely on.
 - The search for shapes runs only for what the exact one did not find. Leaf functions have to be exact.
@@ -27,7 +28,7 @@ Phoenix is still suspended. Order matters: `tls`, `net`, `respawn`, `theme::appl
   120 s background search fills the cache for the next start. `complete` in it means that the search looked
   everywhere, so what is missing is not searched for again.
 - In Safe Mode, only the features of `in_safe_mode` go in, but the search is for all. In `Mode::Bare`, nothing does.
-- `page::prepare`, `sidebar::prepare` and `toasts::prepare` must run before `plan.install`.
+- `prepare` of `page`, `sidebar`, `toasts`, `quick` and `editor` must run before `plan.install`.
 - Detours are `extern "C-unwind"`. Own logic runs in `HookGuard::run`, which turns a hook off after its first panic;
   the original and all other Phoenix functions are called outside it.
 
@@ -43,6 +44,8 @@ All struct offsets, message ids and hashes are for this build. After an update, 
 | pawcord page in the settings | `page.rs` | 23: hooks `settings_page_allowed`, `settings_page_name`, `phoenix_page_render`, `phoenix_page_message`; 19 only called (`ui_*`, `app_redraw`, `allocate`) |
 | pawcord section in the sidebar | `sidebar.rs` | 4: hook `sidebar_logout_row`; `sidebar_grow` is called; `sidebar_render`, `sidebar_page_row` guard the offsets |
 | toasts | `toasts.rs` | 7: hook `app_flush`; `toast_new`, `toast_show`, `app_defer`, `toast_allocate` are called; `window_procedure`, `window_own_messages` are optional and vouch for `NUMBER` |
+| quick css | `quick.rs` | 8, only called: `quick_table`, `quick_theme`, `quick_derive`, `quick_drop_derived`, `quick_set_theme`, `quick_tell_parts`, `quick_tell_windows`, `quick_redraw`. Needs toasts |
+| quick css editor | `editor.rs` | 16, only called: `editor_*`. Needs the page and quick css |
 
 Small `ui_*` functions have identical copies, so most are found by call site in `phoenix_page_render` (`CalledBy`).
 
@@ -62,6 +65,11 @@ Small `ui_*` functions have identical copies, so most are found by call site in 
 - Settings of a user plugin are a view inside the Plugins tab (`View::plugin`). `knobs.rs` works out the value after
   a click, starting from `config.toml`, not from `page-state.json`, which is up to a second behind.
 - `ui_note` takes any colour: colour 10, with the value 0xRRGGBBAA.
+- `find_style` reads the function for an element's style out of `ui_gap`; its offsets are in `mod style`. With it, `Parts::banner` draws the
+  head of the General page from plain boxes, and `Parts::grid` gives buttons the same width. Without it, both are plainer.
+- `Button::icon` is one of Phoenix's icon numbers. There is no table of names: take one from a button of Phoenix's.
+- After the banner, the General page has a status: `Tone` gives notes and squares their colour. Red is for what does not work,
+  yellow for a restart that is needed and Safe Mode. Its restart button takes two clicks (`Act::AskRestart`).
 - `switches.rs` flips lines of `config.toml`; other buttons send an `Action` to the launcher through `page-requests.txt`.
 
 ## Toasts
@@ -78,3 +86,19 @@ Small `ui_*` functions have identical copies, so most are found by call site in 
 - `Text::shared` is a text that Phoenix frees. It must be in memory from `allocate`.
 - An idle Phoenix does not flush. `nudge` posts `gpui`'s message `WM_USER + 4` with the window's own number, read at
   `NUMBER` from its user data on the UI thread. Without it, toasts wait until something else happens.
+
+## Quick CSS
+
+- No hook. Phoenix has four tables with 752 colours each in its own writable memory (`quick_table`, from 0x60 on, in
+  the order of the names). `quick.rs` writes over them on the UI thread, then does what Phoenix does for a new theme.
+- Before the first write, every table must equal one of the themes in the JSON. Else nothing is written (`refused`).
+- A thread reads, checks and writes the files. The UI thread only gets finished colours (`PENDING`) and `STATE`.
+- `toasts::on_ui_thread(job)` runs a function with the app, soon, through the hook of toasts. Jobs must not panic.
+- Known limits: colours that Phoenix has already mixed into something of its own, such as gradient themes, may stay
+  until a restart.
+- The editor is a modal in Phoenix's own layer (`WindowModalHost`, found by `editor_layer` from window and app).
+  Phoenix calls `build` for each drawing, and frees the `Rc`s that we give it (`handler`: two counts and one number).
+- The text field is made once per window and kept, so a draft survives closing the modal. `Editor::next` decides
+  between the draft and the file.
+- `set_text` replaces the text; its neighbour with almost the same arguments inserts at the cursor.
+- What the UI thread wants done with the file goes through `quick::save` and `quick::open_file`.

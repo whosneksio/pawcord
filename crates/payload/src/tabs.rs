@@ -58,6 +58,8 @@ pub enum Act {
     Show(Filter),
     /// The first of the two clicks that a reset takes.
     AskReset,
+    /// The first of two clicks, as [`Self::AskReset`].
+    AskRestart,
     /// Shows the settings of a user plugin, or the list again.
     Configure(Option<&'static str>),
     Turn(Place, Turn),
@@ -67,6 +69,8 @@ pub enum Act {
     AskDefaults,
     Defaults(&'static str),
     TestToast,
+    /// Opens the editor for Quick CSS.
+    EditCss,
 }
 
 /// Where the user is.
@@ -114,7 +118,28 @@ pub struct Button {
     pub id: &'static str,
     pub label: &'static str,
     pub primary: bool,
+    /// One of Phoenix's own, before the label.
+    pub icon: Option<u16>,
     pub message: u8,
+}
+
+/// How something is, as a colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Attention,
+    Bad,
+}
+
+impl Tone {
+    /// As 0xRRGGBB. Each can be read on Discord's dark and light backgrounds.
+    pub fn colour(self) -> u32 {
+        match self {
+            Self::Good => 0x23a55a,
+            Self::Attention => 0xd9902f,
+            Self::Bad => 0xf23f43,
+        }
+    }
 }
 
 /// At the end of a row.
@@ -151,13 +176,22 @@ pub enum Row {
 
 #[derive(Debug)]
 pub enum Block {
+    /// The head of the page, with a name and a line about it.
+    Banner(&'static str, &'static str),
     Title(&'static str),
     Text(&'static str),
+    /// A text in the colour of its tone.
+    Note(Tone, &'static str),
     /// Next to each other.
     Buttons(Vec<Button>),
+    /// In lines of [`COLUMNS`], all of the same width.
+    Grid(Vec<Button>),
     /// Below each other, in a box.
     Rows(Vec<Row>),
 }
+
+/// How many buttons of a [`Block::Grid`] are next to each other.
+pub const COLUMNS: usize = 3;
 
 /// A click on Phoenix's page sends one byte. Phoenix uses the first few numbers, we those from here on.
 pub const FIRST: u8 = 0x40;
@@ -187,13 +221,17 @@ impl Content {
                 .collect();
             content.sections.push(vec![Block::Buttons(buttons)]);
         }
+        if tab == Tab::General {
+            let about = keep(&summary(known));
+            content.sections.push(vec![Block::Banner("pawcord", about)]);
+        }
         if report.safe && matches!(tab, Tab::General | Tab::Plugins) {
             content.safe_mode_banner();
         }
         match tab {
-            Tab::General => content.general(known, report),
+            Tab::General => content.general(view.asked, known, report),
             Tab::Plugins => content.plugins(view, known),
-            Tab::Themes => content.themes(known),
+            Tab::Themes => content.themes(known, report),
             Tab::Backup => content.backup(view.asked, report),
         }
         content
@@ -212,6 +250,7 @@ impl Content {
             id,
             label,
             primary,
+            icon: None,
             message,
         })
     }
@@ -240,6 +279,25 @@ impl Content {
         })
     }
 
+    /// As [`Self::button_row`], with a square in the colour of `tone` before the button.
+    fn toned_row(
+        &mut self,
+        id: &'static str,
+        texts: [&'static str; 3],
+        tone: Tone,
+        primary: bool,
+        act: Act,
+    ) -> Option<Row> {
+        let [name, about, label] = texts;
+        let button = self.button(id, label, primary, act)?;
+        Some(Row::Line {
+            name,
+            about,
+            ends: vec![End::Swatch(tone.colour()), End::Button(button)],
+            id,
+        })
+    }
+
     fn switch(
         &mut self,
         id: &'static str,
@@ -264,7 +322,7 @@ impl Content {
             "Resume Normal Mode",
         ];
         let act = Act::Send(Action::ResumeNormal);
-        let row = self.button_row("resume-normal", texts, true, act);
+        let row = self.toned_row("resume-normal", texts, Tone::Attention, true, act);
         let about = "Resuming restarts Discord at once. If a plugin of yours is the reason, turn it off first.";
         self.sections.push(vec![
             Block::Rows(row.into_iter().collect()),
@@ -279,7 +337,8 @@ impl Content {
                 "Discord has to start again for your last changes.",
                 "Restart Discord",
             ];
-            let row = self.button_row("restart-now", texts, true, Act::Send(Action::Restart));
+            let act = Act::Send(Action::Restart);
+            let row = self.toned_row("restart-now", texts, Tone::Attention, true, act);
             self.sections
                 .push(vec![Block::Rows(row.into_iter().collect())]);
         }
@@ -291,7 +350,8 @@ impl Content {
             return false;
         };
         let texts = ["Mistake in config.toml", keep(mistake), "Open Config"];
-        let row = self.button_row("mistake", texts, true, Act::Send(Action::OpenConfig));
+        let act = Act::Send(Action::OpenConfig);
+        let row = self.toned_row("mistake", texts, Tone::Bad, true, act);
         let about = "The switches are back once it is put right. Backup & Diagnostics has a reset.";
         self.sections.push(vec![
             Block::Rows(row.into_iter().collect()),
@@ -300,61 +360,118 @@ impl Content {
         true
     }
 
-    fn general(&mut self, known: &Known, report: &Report) {
+    /// Whether pawcord works, and what doesn't.
+    fn status(&mut self, known: &Known, report: &Report) {
         let states = &known.states;
-        let version = env!("CARGO_PKG_VERSION");
-        let mut about = format!("Version {version}.");
-        if states.broken.is_none() {
-            let on = states.plugins.iter().filter(|on| **on).count();
-            about += &format!(" {on} of {} built-in plugins on", PLUGINS.len());
-            let mine = &known.page.plugins;
-            if !mine.is_empty() {
-                let on = mine.iter().filter(|p| states.mine.contains(&p.id)).count();
-                about += &format!(", {on} of {} of your own", mine.len());
+        let mut bad = states.broken.is_some();
+        let mut rows = Vec::new();
+        // In Safe Mode, none of the user's plugins runs, and the banner says so.
+        let stopped = if report.safe {
+            0
+        } else {
+            let mine = known.page.plugins.iter();
+            mine.filter(|p| states.mine.contains(&p.id) && p.problem.is_some())
+                .count()
+        };
+        let left_out = known.page.broken.len();
+        if states.broken.is_none() && stopped + left_out > 0 {
+            bad = true;
+            let mut about = Vec::new();
+            if stopped > 0 {
+                about.push(format!("Not running: {stopped}."));
             }
-            about += ".";
+            if left_out > 0 {
+                about.push(format!("Left out: {left_out}."));
+            }
+            let texts = ["Your Plugins", keep(&about.join(" ")), "Details"];
+            let act = Act::Open(Tab::Plugins);
+            rows.extend(self.toned_row("see-plugins", texts, Tone::Bad, false, act));
         }
-        self.sections
-            .push(vec![Block::Title("pawcord"), Block::Text(keep(&about))]);
-        self.restart_banner(known);
-        let broken = self.mistake(known);
+        let off: Vec<_> = report
+            .parts
+            .iter()
+            .filter(|part| part.problem.is_some())
+            .map(|part| part.name)
+            .collect();
+        if !off.is_empty() {
+            bad = true;
+            let about = keep(&format!("Off: {}.", off.join(", ")));
+            let texts = ["Discord Features", about, "Details"];
+            let act = Act::Open(Tab::Backup);
+            rows.extend(self.toned_row("see-diagnostics", texts, Tone::Bad, false, act));
+        }
 
-        let actions = [
-            (
-                "restart",
-                [
-                    "Restart Discord",
-                    "Ends Discord at once and starts it again. A message that you are writing may be lost.",
-                    "Restart",
-                ],
-                Action::Restart,
-            ),
+        let (tone, says) = if bad {
+            (Tone::Bad, "■ Something is not working")
+        } else if known.restart || report.safe {
+            (Tone::Attention, "■ Needs your attention")
+        } else {
+            (Tone::Good, "■ Everything is working")
+        };
+        let mut section = vec![Block::Note(tone, says)];
+        if !rows.is_empty() {
+            section.push(Block::Rows(rows));
+        }
+        self.sections.push(section);
+    }
+
+    fn quick_actions(&mut self, asked: bool) {
+        let (restart, act) = if asked {
+            ("Yes, Restart", Act::Send(Action::Restart))
+        } else {
+            ("Restart Discord", Act::AskRestart)
+        };
+        let send = Act::Send;
+        // The icons are those that Phoenix has on its own buttons and pages about something alike.
+        let buttons = [
+            ("restart", restart, 0x213, act),
+            ("manage-plugins", "Plugins", 0x22a, Act::Open(Tab::Plugins)),
+            ("change-theme", "Themes", 0x1b5, Act::Open(Tab::Themes)),
             (
                 "open-config",
-                ["Open Config", "config.toml, with all settings.", "Open"],
-                Action::OpenConfig,
+                "Edit Config",
+                0x1ec,
+                send(Action::OpenConfig),
             ),
             (
                 "open-plugins",
-                [
-                    "Open Plugins Folder",
-                    "For plugins of your own. New ones are found when pawcord starts.",
-                    "Open",
-                ],
-                Action::OpenPlugins,
+                "Plugins Folder",
+                0x17e,
+                send(Action::OpenPlugins),
             ),
-            (
-                "open-logs",
-                ["Open Logs Folder", "pawcord.log and payload.log.", "Open"],
-                Action::OpenLogs,
-            ),
+            ("open-logs", "Logs Folder", 0x177, send(Action::OpenLogs)),
         ];
-        let rows = actions
+        let buttons = buttons
             .into_iter()
-            .filter_map(|(id, texts, action)| self.button_row(id, texts, false, Act::Send(action)))
+            .filter_map(|(id, label, icon, act)| {
+                let button = self.button(id, label, asked && id == "restart", act)?;
+                Some(Button {
+                    icon: Some(icon),
+                    ..button
+                })
+            })
             .collect();
-        self.sections
-            .push(vec![Block::Title("Quick Actions"), Block::Rows(rows)]);
+        let below = if asked {
+            Block::Note(
+                Tone::Attention,
+                "Are you sure? Discord ends at once. A message that you are writing may be lost.",
+            )
+        } else {
+            Block::Text("New plugins in the folder are found when pawcord starts.")
+        };
+        self.sections.push(vec![
+            Block::Title("Quick Actions"),
+            Block::Grid(buttons),
+            below,
+        ]);
+    }
+
+    fn general(&mut self, asked: bool, known: &Known, report: &Report) {
+        let states = &known.states;
+        self.restart_banner(known);
+        self.status(known, report);
+        let broken = self.mistake(known);
+        self.quick_actions(asked);
 
         if !broken {
             let about = "Writes more to pawcord.log. Works at once.";
@@ -381,10 +498,17 @@ impl Content {
                 states.unsafe_plugins,
                 Switch::UnsafePlugins,
             );
-            self.sections.push(vec![
+            let mut section = vec![
                 Block::Title("Settings"),
                 Block::Rows(debug.into_iter().chain(test).chain(all).collect()),
-            ]);
+            ];
+            if states.unsafe_plugins {
+                section.push(Block::Note(
+                    Tone::Bad,
+                    "■ Unsafe plugins are allowed. One that you approve can take over your account.",
+                ));
+            }
+            self.sections.push(section);
         }
     }
 
@@ -674,7 +798,7 @@ impl Content {
         Some(ends)
     }
 
-    fn themes(&mut self, known: &Known) {
+    fn themes(&mut self, known: &Known, report: &Report) {
         self.restart_banner(known);
         if self.mistake(known) {
             return;
@@ -695,14 +819,51 @@ impl Content {
             Block::Text("Colours for the dark themes. They change when you restart Discord."),
         ];
         section.push(Block::Rows(rows));
-        let preset_only = Theme {
-            preset: states.theme.preset,
-            ..Theme::default()
-        };
-        if states.theme != preset_only {
+        if has_own_colours(&states.theme) {
             section.push(Block::Text(
                 "config.toml also has colours of your own, which go over any of these.",
             ));
+        }
+        self.sections.push(section);
+        self.quick_css(known, report);
+    }
+
+    fn quick_css(&mut self, known: &Known, report: &Report) {
+        let quick = &known.quick;
+        let on = known.states.theme.quick_css;
+        let about = "Your own colours from quick.css, over any theme. Works at once.";
+        let switch = self.switch("quick-css", "Enable Quick CSS", about, on, Switch::QuickCss);
+        let mut ends = Vec::new();
+        if quick.editor {
+            let edit = self.button("quick-css-edit", "Edit Quick CSS", true, Act::EditCss);
+            ends.extend(edit.map(End::Button));
+        }
+        let open = Act::Send(Action::OpenQuickCss);
+        let open = self.button("quick-css-open", "Open File", false, open);
+        ends.extend(open.map(End::Button));
+        let file = Row::Line {
+            id: "quick-css-file-row",
+            name: "Your Colours",
+            about: if quick.editor {
+                "Edit them here, or open the file in your own editor. It counts as soon as you save it."
+            } else {
+                "Opens quick.css in your own editor. It counts as soon as you save it."
+            },
+            ends,
+        };
+        let mut section = vec![
+            Block::Title("Quick CSS"),
+            Block::Rows(switch.into_iter().chain([file]).collect()),
+        ];
+        if report.safe {
+            let why = "Not in Safe Mode.";
+            section.push(Block::Note(Tone::Attention, why));
+        } else if !quick.live {
+            let why =
+                "It does not work with this Discord. Backup & Diagnostics says what is missing.";
+            section.push(Block::Note(Tone::Bad, why));
+        } else if let Some((tone, line)) = &quick.line {
+            section.push(Block::Note(*tone, keep(line)));
         }
         self.sections.push(section);
     }
@@ -754,6 +915,28 @@ impl Content {
         }));
         self.sections.push(section);
     }
+}
+
+/// The version and, if the settings can be read, how many plugins are on.
+fn summary(known: &Known) -> String {
+    let mut text = concat!("Version ", env!("CARGO_PKG_VERSION")).to_owned();
+    let (states, mine) = (&known.states, &known.page.plugins);
+    if states.broken.is_none() {
+        let on = states.plugins.iter().filter(|on| **on).count()
+            + mine.iter().filter(|p| states.mine.contains(&p.id)).count();
+        let all = PLUGINS.len() + mine.len();
+        text += &format!(", {on} of {all} plugins on");
+    }
+    text
+}
+
+/// Whether there is more in it than a preset.
+fn has_own_colours(theme: &Theme) -> bool {
+    let preset_only = Theme {
+        preset: theme.preset,
+        ..Theme::default()
+    };
+    theme.before_start() != preset_only
 }
 
 fn rows_or(rows: Vec<Row>, none: &'static str) -> Block {
@@ -834,7 +1017,9 @@ mod tests {
                 assert!(ids.insert(id), "{id}");
             };
             match block {
-                Block::Buttons(buttons) => buttons.iter().for_each(|b| click(b.id, b.message)),
+                Block::Buttons(buttons) | Block::Grid(buttons) => {
+                    buttons.iter().for_each(|b| click(b.id, b.message))
+                }
                 Block::Rows(rows) => {
                     assert!(!rows.is_empty());
                     for row in rows {
@@ -851,7 +1036,7 @@ mod tests {
                         }
                     }
                 }
-                Block::Title(_) | Block::Text(_) => {}
+                Block::Title(_) | Block::Text(_) | Block::Note(..) | Block::Banner(..) => {}
             }
         }
         messages.sort();
@@ -921,8 +1106,10 @@ mod tests {
         assert!(!on.acts.contains(&Act::Flip(Switch::Mine("p0"))));
         assert!(!texts(&on).contains("bad"));
 
+        known.states.plugins = [false; PLUGINS.len()];
         let header = texts(&content(Tab::General, View::START, &known));
-        assert!(header.contains("1 of 2 of your own"), "{header}");
+        let says = format!("1 of {} plugins on", PLUGINS.len() + 2);
+        assert!(header.contains(&says), "{header}");
     }
 
     fn with_settings(json: serde_json::Value) -> Known {
@@ -1076,6 +1263,152 @@ mod tests {
             assert_eq!(content.acts.contains(&resume), safe);
             assert_eq!(texts(&content).contains("Safe Mode is on"), safe);
         }
+    }
+
+    #[test]
+    fn the_status_says_what_is_wrong() {
+        let good = "Everything is working";
+        let look = "Needs your attention";
+        let bad = "Something is not working";
+        let status = |known: &Known, report: &Report| {
+            texts(&Content::new(
+                Tab::General,
+                &View::START,
+                known,
+                report,
+                false,
+            ))
+        };
+        let fine = Report::default();
+        let mut known = known(2);
+        // The problem of a plugin that is off is none.
+        known.page.plugins[1].problem = Some("threw".into());
+        assert!(status(&known, &fine).contains(good));
+
+        known.restart = true;
+        assert!(status(&known, &fine).contains(look));
+        known.states.mine.insert("p1".into());
+        let shown = status(&known, &fine);
+        assert!(
+            shown.contains(bad) && shown.contains("Not running: 1."),
+            "{shown}"
+        );
+        let safe = Report {
+            safe: true,
+            ..Report::default()
+        };
+        let shown = status(&known, &safe);
+        assert!(
+            shown.contains(look) && !shown.contains("Not running"),
+            "{shown}"
+        );
+
+        let off = Report {
+            parts: vec![Part {
+                name: "toasts",
+                problem: Some("not found".into()),
+            }],
+            ..Report::default()
+        };
+        let shown = status(&Known::default(), &off);
+        assert!(
+            shown.contains(bad) && shown.contains("Off: toasts."),
+            "{shown}"
+        );
+
+        let mut known = Known::default();
+        known.page.broken.push(BrokenPlugin {
+            folder: "bad".into(),
+            problem: "no id".into(),
+        });
+        let shown = status(&known, &fine);
+        assert!(
+            shown.contains(bad) && shown.contains("Left out: 1."),
+            "{shown}"
+        );
+        let mut known = Known::default();
+        known.states.broken = Some("line 3".into());
+        assert!(status(&known, &fine).contains(bad));
+    }
+
+    #[test]
+    fn the_general_page_leads_to_the_others() {
+        let general = content(Tab::General, View::START, &known(0));
+        assert!(general.acts.contains(&Act::Open(Tab::Plugins)));
+        assert!(general.acts.contains(&Act::Open(Tab::Themes)));
+    }
+
+    #[test]
+    fn the_banner_comes_first() {
+        let mut known = known(0);
+        known.restart = true;
+        let report = Report {
+            safe: true,
+            ..Report::default()
+        };
+        let general = Content::new(Tab::General, &View::START, &known, &report, false);
+        assert!(matches!(general.sections[0][..], [Block::Banner(..)]));
+        // Without switches to read, there is nothing to count.
+        known.states.broken = Some("line 3".into());
+        assert!(!texts(&content(Tab::General, View::START, &known)).contains("plugins on"));
+    }
+
+    #[test]
+    fn allowed_unsafe_plugins_are_warned_about() {
+        let mut known = known(0);
+        let says = "Unsafe plugins are allowed";
+        assert!(!texts(&content(Tab::General, View::START, &known)).contains(says));
+        known.states.unsafe_plugins = true;
+        assert!(texts(&content(Tab::General, View::START, &known)).contains(says));
+    }
+
+    #[test]
+    fn quick_css_has_an_editor_only_if_phoenix_has_one() {
+        let mut known = known(0);
+        let shown = |known: &Known| {
+            let content = content(Tab::Themes, View::START, known);
+            (content.acts.clone(), texts(&content))
+        };
+        let open = Act::Send(Action::OpenQuickCss);
+        let flip = Act::Flip(Switch::QuickCss);
+        let (acts, text) = shown(&known);
+        assert!(acts.contains(&open) && acts.contains(&flip) && !acts.contains(&Act::EditCss));
+        assert!(text.contains("does not work with this Discord"), "{text}");
+
+        known.quick.live = true;
+        let (acts, text) = shown(&known);
+        assert!(acts.contains(&open) && !acts.contains(&Act::EditCss));
+        assert!(!text.contains("does not work"), "{text}");
+
+        known.quick.editor = true;
+        known.quick.line = Some((Tone::Good, "Applied (2 tokens)".to_owned()));
+        // It is not one of the colours in config.toml.
+        known.states.theme.quick_css = true;
+        let (acts, text) = shown(&known);
+        assert!(acts.contains(&open) && acts.contains(&Act::EditCss));
+        assert!(text.contains("Applied (2 tokens)"), "{text}");
+        assert!(!text.contains("colours of your own, which"), "{text}");
+
+        let report = Report {
+            safe: true,
+            ..Report::default()
+        };
+        let safe = Content::new(Tab::Themes, &View::START, &known, &report, false);
+        assert!(texts(&safe).contains("Not in Safe Mode"));
+    }
+
+    #[test]
+    fn a_restart_takes_two_clicks() {
+        let known = known(0);
+        let restart = Act::Send(Action::Restart);
+        let first = content(Tab::General, View::START, &known);
+        assert!(first.acts.contains(&Act::AskRestart));
+        assert!(!first.acts.contains(&restart));
+        let asked = View {
+            asked: true,
+            ..View::START
+        };
+        assert!(content(Tab::General, asked, &known).acts.contains(&restart));
     }
 
     #[test]

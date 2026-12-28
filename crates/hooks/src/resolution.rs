@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::AtomicPtr;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use pawcord_scanner::{
     Fingerprint, FunctionRange, Pattern, PeImage, Rva, ScanError, Scanner, Shape, Tolerance, Wanted,
@@ -32,6 +33,9 @@ pub struct Detour {
     pub replacement: NonNull<c_void>,
     pub original: &'static AtomicPtr<c_void>,
 }
+
+// SAFETY: the address of a function, which is only passed on, and a reference that may be shared.
+unsafe impl Sync for Detour {}
 
 /// A function that a feature needs.
 pub struct Target {
@@ -208,12 +212,22 @@ impl ResolutionPlan {
 
     /// Looks through the whole program. This can take seconds, so it belongs on a thread of its own.
     pub fn search(&self, scanner: &Scanner) -> Resolved {
+        self.search_except(scanner, &Resolved::new())
+    }
+
+    /// As [`Self::search`], without those that are `known`. Hooked ones would not be found again.
+    pub fn search_except(&self, scanner: &Scanner, known: &Resolved) -> Resolved {
+        let wanted: Vec<&Target> = self
+            .targets
+            .iter()
+            .filter(|target| !known.contains_key(target.id))
+            .collect();
         let mut found = Resolved::new();
         let mut lost = Vec::new();
-        for target in &self.targets {
-            match search_one(scanner, target, &self.shapes) {
+        for (target, result) in wanted.iter().zip(self.search_each(scanner, &wanted)) {
+            match result {
                 Ok(at) => drop(found.insert(target.id, at)),
-                Err(error) => lost.push((target, error)),
+                Err(error) => lost.push((*target, error)),
             }
         }
         if lost.is_empty() {
@@ -235,6 +249,32 @@ impl ResolutionPlan {
             }
         }
         found
+    }
+
+    /// One result for each target, in their order. Each means a look through the whole program, so all cores help.
+    fn search_each(&self, scanner: &Scanner, targets: &[&Target]) -> Vec<Result<Rva, ScanError>> {
+        let next = AtomicUsize::new(0);
+        let results: Vec<OnceLock<_>> = targets.iter().map(|_| OnceLock::new()).collect();
+        let work = || {
+            while let Some((target, result)) = {
+                let place = next.fetch_add(1, Ordering::Relaxed);
+                targets.get(place).zip(results.get(place))
+            } {
+                let _ = result.set(search_one(scanner, target, &self.shapes));
+            }
+        };
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        std::thread::scope(|scope| {
+            // This thread does its part too, and all of it if there can be no others.
+            for _ in 1..threads.min(targets.len()) {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+            }
+            work();
+        });
+        results
+            .into_iter()
+            .map(|result| result.into_inner().unwrap_or(Err(ScanError::NotFound)))
+            .collect()
     }
 
     /// Looks for functions whose code changed, or that of the function that calls them.

@@ -172,7 +172,7 @@ async fn world(plugins: Vec<Arc<dyn Plugin>>) -> World {
 }
 
 fn all_plugins() -> Vec<Arc<dyn Plugin>> {
-    let plugins = pawcord_plugins::all(&Default::default(), None).unwrap();
+    let plugins = pawcord_builtin::all(&Default::default(), None).unwrap();
     plugins.into_iter().map(|(plugin, _)| plugin).collect()
 }
 
@@ -536,12 +536,7 @@ async fn gateway_story(zlib: bool) {
         (&kept["t"], &kept["s"]),
         (&json!("MESSAGE_UPDATE"), &json!(3))
     );
-    assert!(
-        kept["d"]["content"]
-            .as_str()
-            .unwrap()
-            .starts_with(&format!("hello{DELETED_MARK}\n"))
-    );
+    assert_eq!(kept["d"]["content"], format!("hello{DELETED_MARK}"));
 
     // Dropped as a whole, with an update of ours in its place.
     sent.send(

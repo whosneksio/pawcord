@@ -102,7 +102,7 @@ struct Later {
 
 type New = unsafe extern "C-unwind" fn(*mut RawToast, *const Text) -> *mut RawToast;
 type Show = unsafe extern "C-unwind" fn(*const Windows, *mut c_void, *mut RawToast, u64, u32);
-type Defer = unsafe extern "C-unwind" fn(*mut c_void, *mut Later, *const LaterTable);
+type Defer = unsafe extern "C-unwind" fn(*mut c_void, *mut c_void, *const LaterTable);
 type Allocate = unsafe extern "C-unwind" fn(usize, usize) -> *mut c_void;
 
 struct Parts {
@@ -126,6 +126,34 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static SEEN: Mutex<Seen> = Mutex::new(Seen::new());
 /// Whether [`flush`], which runs very often, has something to do.
 static WANTED: AtomicBool = AtomicBool::new(false);
+/// What other parts want done with the app, see [`on_ui_thread`].
+static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+
+/// Gets Phoenix's app, on its thread and with nothing else using it. Phoenix's functions may be called in it, so
+/// it must not panic.
+pub type Job = unsafe fn(*mut c_void);
+
+static JOB: LaterTable = LaterTable {
+    drop: forget,
+    size: size_of::<Job>(),
+    align: align_of::<Job>(),
+    call_once: run,
+};
+
+/// Has Phoenix call `job` once, very soon. Waits for nothing. Only if this feature is on.
+pub fn on_ui_thread(job: Job) {
+    let mut jobs = jobs();
+    if !jobs.iter().any(|other| std::ptr::fn_addr_eq(*other, job)) {
+        jobs.push(job);
+    }
+    drop(jobs);
+    WANTED.store(true, Ordering::Release);
+    nudge();
+}
+
+fn jobs() -> MutexGuard<'static, Vec<Job>> {
+    JOBS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub fn targets() -> Vec<Target> {
     let target = |id, required, size, hash, detour| Target {
@@ -233,6 +261,7 @@ pub fn turn_on(folder: &Path) {
                     }
                     queue.is_due(now)
                 };
+                let due = due || !jobs().is_empty();
                 WANTED.store(due, Ordering::Release);
                 if due && nudged.elapsed() >= NUDGE {
                     nudged = now;
@@ -418,6 +447,17 @@ unsafe extern "C-unwind" fn flush(app: *mut c_void) {
     if WANTED.swap(false, Ordering::AcqRel)
         && let Some(parts) = PARTS.get()
     {
+        for job in GUARD
+            .run(|| std::mem::take(&mut *jobs()))
+            .unwrap_or_default()
+        {
+            // SAFETY: as for the toast below. Phoenix calls `run` with the box.
+            unsafe {
+                let later = parts.allocate(size_of::<Job>(), align_of::<Job>());
+                later.cast::<Job>().write(job);
+                (parts.defer)(app, later, &JOB);
+            }
+        }
         let next = GUARD.run(|| {
             let now = Instant::now();
             if let Some(procedure) = parts.window_procedure
@@ -442,7 +482,7 @@ unsafe extern "C-unwind" fn flush(app: *mut c_void) {
                     seconds: duration.as_secs(),
                     nanoseconds: duration.subsec_nanos(),
                 });
-                (parts.defer)(app, later, &LATER);
+                (parts.defer)(app, later.cast(), &LATER);
             }
         }
     }
@@ -479,6 +519,13 @@ impl Parts {
 
 /// Called if the app goes before it came to the toast. Its text is then left where it is.
 unsafe extern "C-unwind" fn forget(_: *mut c_void) {}
+
+/// # Safety
+/// `this` must be a [`Job`], and `app` Phoenix's app, on its thread. Phoenix frees the box.
+unsafe extern "C-unwind" fn run(this: *mut c_void, app: *mut c_void) {
+    // SAFETY: the caller's promise.
+    unsafe { (this.cast::<Job>().read())(app) }
+}
 
 /// # Safety
 /// `this` must be a [`Later`] that is not used afterwards, and `app` Phoenix's app, on its thread. Phoenix frees
@@ -613,7 +660,7 @@ mod tests {
     fn a_toast_is_left_for_the_app() {
         use std::cell::{Cell, RefCell};
         thread_local! {
-            static LATER_CALL: RefCell<Option<(usize, *mut Later, *const LaterTable)>> = const { RefCell::new(None) };
+            static LATER_CALL: RefCell<Option<(usize, *mut c_void, *const LaterTable)>> = const { RefCell::new(None) };
             static FLUSHED: Cell<usize> = const { Cell::new(0) };
             static SHOWN: RefCell<Vec<(String, u8, u64, u32)>> = const { RefCell::new(Vec::new()) };
         }
@@ -623,7 +670,7 @@ mod tests {
         }
         unsafe extern "C-unwind" fn defer(
             app: *mut c_void,
-            it: *mut Later,
+            it: *mut c_void,
             table: *const LaterTable,
         ) {
             LATER_CALL.set(Some((app.addr(), it, table)));
@@ -685,12 +732,28 @@ mod tests {
         let (given, later, table) = LATER_CALL.take().unwrap();
         assert_eq!(given, app.addr());
         // SAFETY: as Rust calls a box with a closure.
-        unsafe { ((*table).call_once)(later.cast(), app) };
+        unsafe { ((*table).call_once)(later, app) };
         assert_eq!(SHOWN.take(), [("Saved".to_owned(), 1, 2, 500_000_000)]);
         // Nothing else is waiting.
         WANTED.store(true, Ordering::Release);
         flush();
         assert!(LATER_CALL.take().is_none());
         assert_eq!(FLUSHED.get(), 3);
+
+        // Other parts leave their work in the same way, each only once at a time.
+        thread_local!(static DONE: Cell<usize> = const { Cell::new(0) });
+        unsafe fn job(app: *mut c_void) {
+            DONE.set(DONE.get() + app.addr());
+        }
+        on_ui_thread(job);
+        on_ui_thread(job);
+        flush();
+        assert_eq!(DONE.get(), 0);
+        let (_, later, table) = LATER_CALL.take().unwrap();
+        // SAFETY: as above.
+        unsafe { ((*table).call_once)(later, app) };
+        assert_eq!(DONE.get(), app.addr());
+        flush();
+        assert!(LATER_CALL.take().is_none());
     }
 }

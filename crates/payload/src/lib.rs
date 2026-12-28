@@ -5,10 +5,12 @@
 //! Phoenix. Native features go through [`pawcord_hooks::ResolutionPlan`] instead, see [`native`].
 
 mod deleted;
+mod editor;
 mod knobs;
 mod native;
 mod net;
 mod page;
+mod quick;
 mod respawn;
 mod sidebar;
 mod switches;

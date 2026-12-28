@@ -5,7 +5,7 @@ use std::fmt::{self, Debug, Write as _};
 use std::io::{IsTerminal, Write as _};
 
 use pawcord_plugin_api::native::{NativeReport, NativeStatus, Source};
-use pawcord_user_plugins::{LOG_TARGET, plain};
+use pawcord_scripting::{LOG_TARGET, plain};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::fmt::format::{Format, Writer};

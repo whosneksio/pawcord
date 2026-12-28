@@ -66,8 +66,36 @@ fn is_same_client(program: &Path, phoenix: &Path) -> bool {
     a == b || (a.0 == b.0 && a.1 == b.1 && versioned(&a.2) && versioned(&b.2))
 }
 
+/// Whether this is the old client next to `phoenix`, or the program above both that starts one of them.
+fn is_other_client(program: &Path, phoenix: &Path) -> bool {
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let Some((version, discord)) = phoenix.parent().and_then(|v| Some((v, v.parent()?))) else {
+        return false;
+    };
+    let name = |path: &Path| path.file_name().map(|name| lower(Path::new(name)));
+    // A program that the user chose may be anywhere, and says nothing about the folders around it.
+    if !name(version).is_some_and(|name| name.starts_with("phoenix-"))
+        || name(program) != name(phoenix)
+    {
+        return false;
+    }
+    let Some(folder) = program.parent() else {
+        return false;
+    };
+    lower(folder) == lower(discord)
+        || (name(folder).is_some_and(|name| name.starts_with("app-"))
+            && folder.parent().map(lower) == Some(lower(discord)))
+}
+
 /// The ids of the processes that run this client.
 pub fn running(phoenix: &Path) -> Result<Vec<u32>> {
+    running_as(phoenix, is_same_client)
+}
+
+/// Compares a program with Phoenix's.
+type Matches = fn(&Path, &Path) -> bool;
+
+fn running_as(phoenix: &Path, matches: Matches) -> Result<Vec<u32>> {
     let name = phoenix.file_name().unwrap_or_default().to_string_lossy();
     // SAFETY: a new handle, ours to close.
     let list = unsafe { Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?) };
@@ -85,8 +113,7 @@ pub fn running(phoenix: &Path) -> Result<Vec<u32>> {
             .position(|&c| c == 0)
             .unwrap_or(entry.szExeFile.len());
         if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case(&name)
-            && program_of(entry.th32ProcessID)
-                .is_some_and(|program| is_same_client(&program, phoenix))
+            && program_of(entry.th32ProcessID).is_some_and(|program| matches(&program, phoenix))
         {
             found.push(entry.th32ProcessID);
         }
@@ -156,14 +183,23 @@ pub fn pulse(processes: &[u32]) -> Pulse {
 
 /// Ends all processes that run this client, and waits until they are gone.
 pub fn end_all(phoenix: &Path, patience: Duration) -> Result<()> {
+    end_as(phoenix, patience, is_same_client)
+}
+
+/// Ends the old client and Discord's own starter, which would start a Phoenix without pawcord.
+pub fn end_others(phoenix: &Path, patience: Duration) -> Result<()> {
+    end_as(phoenix, patience, is_other_client)
+}
+
+fn end_as(phoenix: &Path, patience: Duration, matches: Matches) -> Result<()> {
     let start = Instant::now();
     loop {
-        let left = running(phoenix)?;
+        let left = running_as(phoenix, matches)?;
         if left.is_empty() {
             return Ok(());
         }
         if start.elapsed() > patience {
-            bail!("Phoenix could not be ended");
+            bail!("Discord could not be ended");
         }
         for id in left {
             // SAFETY: a new handle, ours to close.
@@ -173,7 +209,7 @@ pub fn end_all(phoenix: &Path, patience: Duration) -> Result<()> {
                 continue; // It has ended.
             };
             // Asked again now that the handle keeps the id from going to another program.
-            if program_of(id).is_some_and(|program| is_same_client(&program, phoenix)) {
+            if program_of(id).is_some_and(|program| matches(&program, phoenix)) {
                 // An error means it is ending already; the next round tells.
                 // SAFETY: the handle is open and allows this.
                 let _ = unsafe { TerminateProcess(*process, 0) };
@@ -455,6 +491,25 @@ mod tests {
         ] {
             assert_eq!(is_same_client(Path::new(other), phoenix), same, "{other}");
         }
+    }
+
+    #[test]
+    fn the_old_client_and_the_starter_make_way() {
+        let phoenix = Path::new(r"C:\Discord\phoenix-2.0.1\Discord.exe");
+        for (other, ends) in [
+            (r"C:\Discord\app-1.0.9275\Discord.exe", true),
+            (r"c:\discord\App-1.0.9275\discord.exe", true),
+            (r"C:\Discord\Discord.exe", true),
+            (r"C:\Discord\phoenix-2.0.1\Discord.exe", false),
+            (r"C:\Discord\Update.exe", false),
+            (r"C:\Discord\other\Discord.exe", false),
+            (r"C:\DiscordPTB\app-1.0.1\Discord.exe", false),
+        ] {
+            assert_eq!(is_other_client(Path::new(other), phoenix), ends, "{other}");
+        }
+        let chosen = Path::new(r"C:\Discord\mine\Discord.exe");
+        let old = Path::new(r"C:\Discord\app-1.0.9275\Discord.exe");
+        assert!(!is_other_client(old, chosen));
     }
 
     #[test]
