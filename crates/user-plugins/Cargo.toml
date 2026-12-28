@@ -1,0 +1,36 @@
+[package]
+name = "pawcord-user-plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+pawcord-cert.workspace = true
+pawcord-plugin-api.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rquickjs.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+pawcord-plugins.workspace = true
+pawcord-proxy.workspace = true
+futures-util.workspace = true
+rcgen.workspace = true
+tokio-tungstenite.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

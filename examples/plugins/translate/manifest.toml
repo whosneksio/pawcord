@@ -1,0 +1,36 @@
+id = "translate"
+name = "Translate"
+version = "1.0.0"
+author = "pawcord"
+description = "Shows a translation below messages, in channels you choose. Sends their text to a translation service."
+permissions = ["inject_events", "current_user", "names"]
+# For a LibreTranslate of your own, add its host here and set it below.
+allowed_hosts = ["libretranslate.com"]
+
+[interests]
+events = ["MESSAGE_CREATE"]
+responses = [{ method = "GET", path = "/channels/*/messages" }]
+
+[settings.channels]
+type = "list"
+label = "Channels"
+description = "Ids of channels. The text of all messages there goes to the service. Nothing is sent from others."
+default = []
+
+[settings.target]
+type = "string"
+label = "Your language"
+description = "A code such as en, de or pl."
+default = "en"
+
+[settings.host]
+type = "string"
+label = "Service"
+description = "A LibreTranslate server. It has to be in allowed_hosts of the manifest too."
+default = "libretranslate.com"
+
+[settings.api_key]
+type = "string"
+label = "API key"
+description = "libretranslate.com needs one. It is stored as plain text."
+default = ""

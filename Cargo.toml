@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace.dependencies]
+pawcord-cert = { path = "crates/cert" }
+pawcord-plugin-api = { path = "crates/plugin-api" }
+pawcord-proxy = { path = "crates/proxy" }
+pawcord-plugins = { path = "crates/plugins" }
+pawcord-scanner = { path = "crates/scanner" }
+pawcord-hooks = { path = "crates/hooks" }
+pawcord-user-plugins = { path = "crates/user-plugins" }
+
+tokio = { version = "1.55", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+hyper = { version = "1.13", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "server-auto", "tokio", "http1", "http2"] }
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "http2", "aws-lc-rs", "tls12"] }
+http-body-util = "0.1.5"
+tokio-tungstenite = "0.30"
+tower-service = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+bytes = "1.12"
+http = "1.6"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+# Ships assembled objects, so building needs no NASM.
+aws-lc-rs = { version = "1", default-features = false, features = ["prebuilt-nasm"] }
+time = "0.3.55"
+zstd = { version = "0.14.6", default-features = false }
+flate2 = { version = "1.2", default-features = false, features = ["zlib-rs"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
+memchr = "2.8"
+# Without `rust-alloc`, which would switch the memory limit off.
+rquickjs = "0.15"
+minhook = "0.9"
+windows = "0.101"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
+# The settings of a user plugin are shown in the order of its manifest.
+toml = { version = "1.2", features = ["preserve_order"] }
+toml_edit = "0.25"
+async-trait = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+anyhow = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+# Hook detours rely on catch_unwind, so panics must unwind.
+panic = "unwind"

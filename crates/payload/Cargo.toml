@@ -1,0 +1,37 @@
+[package]
+name = "pawcord-payload"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "pawcord_payload"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pawcord-hooks.workspace = true
+pawcord-plugin-api.workspace = true
+pawcord-scanner.workspace = true
+memchr.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+windows = { workspace = true, features = [
+  "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Cryptography",
+  "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader",
+  "Win32_System_Memory", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Environment",
+  "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+iced-x86.workspace = true
+pawcord-cert.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+time.workspace = true
+
+[lints]
+workspace = true

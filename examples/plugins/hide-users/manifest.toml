@@ -1,0 +1,15 @@
+id = "hide-users"
+name = "Hide Users"
+version = "1.0.0"
+author = "pawcord"
+description = "Hides messages and typing of users you choose, more thoroughly than a block."
+
+[interests]
+events = ["MESSAGE_CREATE", "MESSAGE_UPDATE", "TYPING_START"]
+responses = [{ method = "GET", path = "/channels/*/messages" }]
+
+[settings.users]
+type = "list"
+label = "Users"
+description = "Their ids. New messages don't appear, older ones lose their contents."
+default = []

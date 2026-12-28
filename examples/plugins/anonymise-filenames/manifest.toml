@@ -1,0 +1,29 @@
+id = "anonymise-filenames"
+name = "Anonymise Filenames"
+version = "1.0.0"
+author = "pawcord"
+description = "Gives the files you upload new names."
+
+[interests]
+requests = [
+  { method = "POST", path = "/channels/*/attachments", body = true },
+  { method = "POST", path = "/channels/*/messages", body = true },
+]
+
+[settings.method]
+type = "select"
+label = "New names"
+default = "random"
+options = ["random", "constant", "time"]
+
+[settings.length]
+type = "number"
+label = "Length of random names"
+default = 8
+min = 4
+max = 32
+
+[settings.constant]
+type = "string"
+label = "The constant name"
+default = "file"

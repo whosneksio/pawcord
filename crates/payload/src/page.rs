@@ -1,0 +1,814 @@
+//! The pawcord pages in Phoenix's settings.
+//!
+//! Phoenix has a page about itself, number 16, that most accounts are not shown. Four hooks make it ours:
+//! [`allowed`] shows its row, [`name`] gives the row our name, [`render`] draws the content, and
+//! [`message`] gets the clicks. Opening the page and scrolling stay Phoenix's own work. What is on it
+//! depends on the tab, see [`crate::tabs`]. The tabs have rows of their own from [`crate::sidebar`], next to
+//! that of Phoenix's part if the account has the page anyway. Without them, the page starts with a button for
+//! each tab, and has Phoenix's part at its end.
+//!
+//! The content is built with the functions that Phoenix's own page uses, each called as there. The compiler
+//! made several copies of most of them, so they are found through the places in [`render`] that call them.
+//! The offsets are those of Phoenix 2.0.102170; fingerprints and shapes keep this away from other code.
+//!
+//! Phoenix's functions must not be called inside a [`HookGuard`]: it can't catch a panic of theirs.
+
+use std::ffi::c_void;
+use std::mem::MaybeUninit;
+use std::path::{Path, PathBuf};
+use std::ptr::{NonNull, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use pawcord_hooks::{Detour, HookGuard, Resolved, Strategy, Target};
+use pawcord_plugin_api::page::Action;
+use pawcord_scanner::{Fingerprint, PeImage, Rva, Tolerance};
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+
+use crate::switches::Switches;
+use crate::tabs::{Act, Block, Button, Content, End, FIRST, Report, Row, Tab, View};
+use crate::{native, sidebar};
+
+pub const FEATURE: &str = "pawcord page in the settings";
+pub const PAGE: u8 = 16;
+pub const TITLE: &str = "pawcord";
+
+/// An element. Phoenix's functions take it over, change it and hand it back.
+type Node = *mut c_void;
+
+/// Phoenix's `SharedString`. This kind points to a text that lasts as long as the process.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Text {
+    kind: usize,
+    pub start: *const u8,
+    pub len: usize,
+}
+
+impl Text {
+    const STATIC: usize = 0x18;
+    const SHARED: u8 = 0x19;
+    /// In an `Option`.
+    const NONE: Self = Self {
+        kind: 0xff,
+        start: std::ptr::null(),
+        len: 0,
+    };
+
+    pub const fn new(text: &'static str) -> Self {
+        Self {
+            kind: Self::STATIC,
+            start: text.as_ptr(),
+            len: text.len(),
+        }
+    }
+
+    /// How much memory [`Self::shared`] needs for a text of this length: two counts and the text.
+    pub fn shared_size(len: usize) -> usize {
+        (2 * size_of::<usize>() + len).next_multiple_of(align_of::<usize>())
+    }
+
+    /// One that Phoenix counts the uses of, and frees after the last.
+    ///
+    /// # Safety
+    /// `place` must be new memory of Phoenix's allocator, aligned for `usize`, with [`Self::shared_size`] bytes.
+    pub unsafe fn shared(text: &str, place: *mut u8) -> Self {
+        // SAFETY: the caller's promise.
+        unsafe {
+            place.cast::<[usize; 2]>().write([1, 1]);
+            let start = place.add(size_of::<[usize; 2]>());
+            start.copy_from_nonoverlapping(text.as_ptr(), text.len());
+        }
+        Self {
+            kind: Self::SHARED.into(),
+            start: place,
+            len: text.len(),
+        }
+    }
+
+    /// Whether it has a count that a drop would have to lower. The kind is one byte.
+    pub fn is_shared(&self) -> bool {
+        self.kind as u8 == Self::SHARED
+    }
+}
+
+/// What a switch row has besides its name.
+#[repr(C)]
+struct Extras {
+    spoken_name: Text,
+    note: Text,
+    unused: usize,
+    note_node: Node,
+    badge: [usize; 2],
+    icon: u16,
+}
+
+const _: () = assert!(size_of::<Text>() == 0x18 && std::mem::offset_of!(Extras, icon) == 0x50);
+
+/// Phoenix's `Rc` of a click's message: two counts and the value.
+#[repr(C)]
+struct Message {
+    strong: usize,
+    weak: usize,
+    value: u8,
+}
+
+/// The first fields of what the page's handler gets.
+#[repr(C)]
+struct Click {
+    window: *mut c_void,
+    app: *mut c_void,
+    /// Its first two numbers say which view it is.
+    page: *const [u32; 2],
+    entity: *const c_void,
+    message: u8,
+}
+
+/// The first fields of what a view gets when it is drawn.
+#[repr(C)]
+struct Context {
+    app: *mut c_void,
+    /// Which view it is.
+    view: [u32; 2],
+}
+
+/// Phoenix's button, which it takes over.
+#[repr(C, align(16))]
+struct RawButton([u8; 0x260]);
+
+/// In it: 0 for one that stands out, 1 for a quiet one.
+const BUTTON_LOOK: usize = 0x25d;
+
+/// The colour of a note that is its value, as 0xRRGGBBAA.
+const OWN_COLOUR: u32 = 10;
+
+type Allowed = unsafe extern "C-unwind" fn(u8, u64) -> bool;
+type Name = unsafe extern "C-unwind" fn(*mut Text, u8) -> *mut Text;
+type Render = unsafe extern "C-unwind" fn(*const c_void, *const Context) -> Node;
+type Handler = unsafe extern "C-unwind" fn(u8, *const Click) -> usize;
+
+static ALLOWED: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static NAME: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static RENDER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static MESSAGE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static GUARD: HookGuard = HookGuard::new("pawcord page");
+
+/// Whether Phoenix would show the account its own page.
+static THEIRS: AtomicBool = AtomicBool::new(false);
+static PARTS: OnceLock<Parts> = OnceLock::new();
+static SHOWN: OnceLock<Mutex<Shown>> = OnceLock::new();
+/// The view of the page, once it was drawn.
+static PAGE_VIEW: AtomicU64 = AtomicU64::new(0);
+static OPEN: Mutex<View> = Mutex::new(View::START);
+
+/// What the page was drawn from.
+struct Shown {
+    folder: PathBuf,
+    switches: Switches,
+    /// What each message of the last drawing stands for.
+    acts: Vec<Act>,
+}
+
+/// Phoenix's functions for elements.
+struct Parts {
+    node: unsafe extern "C-unwind" fn() -> Node,
+    flex: unsafe extern "C-unwind" fn(Node) -> Node,
+    column: unsafe extern "C-unwind" fn(Node) -> Node,
+    gap: unsafe extern "C-unwind" fn(Node, f32) -> Node,
+    /// Pixels at the size that the user has set for the app.
+    pixels: unsafe extern "C-unwind" fn(u8) -> f32,
+    add: unsafe extern "C-unwind" fn(Node, Node) -> Node,
+    /// The current theme, as an address and what kind of pointer that is.
+    theme: unsafe extern "C-unwind" fn(*mut c_void) -> *const ThemeRef,
+    title: unsafe extern "C-unwind" fn(*const Text, *const u8) -> Node,
+    text: unsafe extern "C-unwind" fn(*const Text, *const u8) -> Node,
+    /// Text style, colour, a value for the colour [`OWN_COLOUR`], the text and the theme's colours.
+    note: unsafe extern "C-unwind" fn(u16, u32, u32, *const Text, *const u8) -> Node,
+    switch: unsafe extern "C-unwind" fn(
+        *const Text,
+        *const Text,
+        *const Extras,
+        u8,
+        u8,
+        *mut Message,
+        *const c_void,
+        *const u8,
+    ) -> Node,
+    row: unsafe extern "C-unwind" fn(*const u8, usize, Node) -> Node,
+    /// The place for the button, its id and its text.
+    button: unsafe extern "C-unwind" fn(*mut RawButton, *const u8, usize, *const Text),
+    /// The place for the same button with this message.
+    button_message: unsafe extern "C-unwind" fn(*mut RawButton, *mut RawButton, u8),
+    button_node: unsafe extern "C-unwind" fn(*mut RawButton, *const u8) -> Node,
+    /// Title, description, what is at the end, and the theme's colours.
+    button_row: unsafe extern "C-unwind" fn(*const Text, *const Text, Node, *const u8) -> Node,
+    /// Takes a `Vec` of rows: capacity, address and length.
+    group: unsafe extern "C-unwind" fn(*const [usize; 3]) -> Node,
+    allocate: unsafe extern "C-unwind" fn(usize, usize) -> *mut c_void,
+    redraw: unsafe extern "C-unwind" fn(*mut c_void, u32, u32),
+    /// What Phoenix's `dyn Any` knows about a [`Message`].
+    message_type: *const c_void,
+}
+
+// SAFETY: addresses of code and constants of the program, which stay as they are.
+unsafe impl Send for Parts {}
+// SAFETY: as above.
+unsafe impl Sync for Parts {}
+
+#[repr(C)]
+struct ThemeRef {
+    other: [usize; 2],
+    kind: usize,
+    address: *const u8,
+}
+
+const RENDER_PRINT: Fingerprint = Fingerprint {
+    size: 0xcd0,
+    hash: 0x2f66_d8fe_a81f_7bf6,
+};
+
+/// Where in the function that gives a button its message the type of the message is loaded.
+const MESSAGE_TYPE_AT: u32 = 0x91;
+
+pub fn targets() -> Vec<Target> {
+    let target = |id, strategy, size, hash, detour| Target {
+        id,
+        feature: FEATURE,
+        required: true,
+        strategies: vec![strategy],
+        expected: Fingerprint { size, hash },
+        tolerance: match id {
+            // We read from one of its instructions, at MESSAGE_TYPE_AT.
+            "ui_button_message" => Tolerance::Exact,
+            // It only gets the app, which we know nothing about.
+            "app_redraw" => Tolerance::SameArguments,
+            _ => Tolerance::SameLayout,
+        },
+        detour,
+    };
+    let detour = |replacement: *mut c_void, original| {
+        NonNull::new(replacement).map(|replacement| Detour {
+            replacement,
+            original,
+        })
+    };
+    let called = |id, at, size, hash| {
+        let caller = RENDER_PRINT;
+        target(id, Strategy::CalledBy { caller, at }, size, hash, None)
+    };
+    let found = |id, size, hash| target(id, Strategy::Fingerprint, size, hash, None);
+    vec![
+        target(
+            "settings_page_allowed",
+            Strategy::CalledBy {
+                caller: Fingerprint {
+                    size: 0x258,
+                    hash: 0x95c1_f4e1_0473_2702,
+                },
+                at: 0x172,
+            },
+            0xcb,
+            0xa263_627b_42c5_3420,
+            detour(allowed as Allowed as *mut c_void, &ALLOWED),
+        ),
+        target(
+            "settings_page_name",
+            Strategy::Fingerprint,
+            0x830,
+            0x7dd2_91a5_98a8_bc61,
+            detour(name as Name as *mut c_void, &NAME),
+        ),
+        target(
+            "phoenix_page_render",
+            Strategy::Fingerprint,
+            RENDER_PRINT.size,
+            RENDER_PRINT.hash,
+            detour(render as Render as *mut c_void, &RENDER),
+        ),
+        target(
+            "phoenix_page_message",
+            Strategy::FingerprintWithText {
+                at: 0xe7,
+                text: "discord_desktop_user_settings_view::phoenix::PhoenixPage",
+            },
+            0x166,
+            0x924d_7315_c431_b7fd,
+            detour(message as Handler as *mut c_void, &MESSAGE),
+        ),
+        called("ui_node", 0x5e, 0x114, 0x5fa7_5360_265e_ca21),
+        called("ui_theme", 0x8e, 0x16f, 0x8a0d_efbf_38b4_33a2),
+        called("ui_button", 0x178, 0x163, 0x21df_a658_d5be_a750),
+        called("ui_button_message", 0x1ac, 0xcd, 0x3f45_b732_72dc_e71e),
+        called("ui_flex", 0x476, 0x33, 0x08c3_bb1c_d26b_8d83),
+        called("ui_column", 0x48d, 0x33, 0xc877_bd8a_71be_c4ae),
+        called("ui_pixels", 0x4a6, 0x23, 0xd043_5ccf_6b5d_2b9a),
+        called("ui_gap", 0x4b9, 0x4e, 0xd712_5f3f_5f76_99a1),
+        called("ui_title", 0x5d3, 0x8b, 0x4777_a6cc_1679_c503),
+        called("ui_add", 0x5e6, 0x6b, 0xf307_03e1_647c_aedd),
+        called("ui_text", 0x6b9, 0x60, 0x3249_6290_e1e7_0d2c),
+        called("ui_row", 0x8b6, 0xf3, 0xd4cc_d20c_5d5b_770a),
+        called("ui_group", 0xc5b, 0xc1, 0xc7ff_eeaa_9c08_4532),
+        found("ui_note", 0xb7, 0x628a_1eb4_ba6c_e4aa),
+        found("ui_button_node", 0x5903, 0x450a_d2fb_decf_d984),
+        found("ui_button_row", 0x170, 0x6ecb_58f9_ee2a_e58d),
+        found("ui_switch", 0x1219, 0x3036_1e18_489c_7446),
+        found("app_redraw", 0x629, 0x6532_491b_58ca_8b97),
+        allocate_target("allocate", FEATURE),
+    ]
+}
+
+/// The function that gives memory which Phoenix can free, for any feature that needs it.
+pub fn allocate_target(id: &'static str, feature: &'static str) -> Target {
+    Target {
+        id,
+        feature,
+        required: true,
+        strategies: vec![Strategy::CalledBy {
+            caller: Fingerprint {
+                size: 0x128,
+                hash: 0xe14e_a424_76a8_06ac,
+            },
+            at: 0x6c,
+        }],
+        expected: Fingerprint {
+            size: 0x5d,
+            hash: 0x7208_01b6_7e52_d57d,
+        },
+        tolerance: Tolerance::SameLayout,
+        detour: None,
+    }
+}
+
+/// To be called before the hooks go in. If something is missing, they don't, and this has no effect.
+///
+/// # Safety
+/// `resolved` must come from a plan with [`targets`] and from this image, which is the running program.
+pub unsafe fn prepare(image: &PeImage, resolved: &Resolved, folder: &Path) {
+    // SAFETY: passed on.
+    if let Some(parts) = unsafe { Parts::find(image, resolved) } {
+        let _ = SHOWN.set(Mutex::new(Shown {
+            folder: folder.to_owned(),
+            switches: Switches::new(folder),
+            acts: Vec::new(),
+        }));
+        let _ = PARTS.set(parts);
+    }
+}
+
+/// The address that a `lea` with seven bytes loads.
+pub fn loaded_address(image: &PeImage, load: Rva) -> Option<Rva> {
+    let distance: i32 = image.read(Rva(load.0 + 3))?;
+    Some(Rva((load.0 + 7).wrapping_add_signed(distance)))
+}
+
+impl Parts {
+    /// # Safety
+    /// As [`prepare`].
+    unsafe fn find(image: &PeImage, resolved: &Resolved) -> Option<Self> {
+        /// # Safety
+        /// `F` must be the type of a pointer to the function that is there.
+        unsafe fn function<F: Copy>(image: &PeImage, at: Rva) -> F {
+            const { assert!(size_of::<F>() == size_of::<*const u8>()) };
+            let address = image.address(at);
+            // SAFETY: the caller's promise, and both are the size of a pointer.
+            unsafe { std::mem::transmute_copy(&address) }
+        }
+        let at = |id| resolved.get(id).copied();
+        let load = Rva(at("ui_button_message")?.0 + MESSAGE_TYPE_AT);
+        let message_type = loaded_address(image, load)?;
+        // SAFETY: each has the fingerprint of the function that its type here was read from.
+        unsafe {
+            Some(Self {
+                node: function(image, at("ui_node")?),
+                flex: function(image, at("ui_flex")?),
+                column: function(image, at("ui_column")?),
+                gap: function(image, at("ui_gap")?),
+                pixels: function(image, at("ui_pixels")?),
+                add: function(image, at("ui_add")?),
+                theme: function(image, at("ui_theme")?),
+                title: function(image, at("ui_title")?),
+                text: function(image, at("ui_text")?),
+                note: function(image, at("ui_note")?),
+                switch: function(image, at("ui_switch")?),
+                row: function(image, at("ui_row")?),
+                button: function(image, at("ui_button")?),
+                button_message: function(image, at("ui_button_message")?),
+                button_node: function(image, at("ui_button_node")?),
+                button_row: function(image, at("ui_button_row")?),
+                group: function(image, at("ui_group")?),
+                allocate: function(image, at("allocate")?),
+                redraw: function(image, at("app_redraw")?),
+                message_type: image.address(message_type).cast(),
+            })
+        }
+    }
+
+    /// The theme's colours.
+    ///
+    /// # Safety
+    /// `app` must be the app that is drawing.
+    unsafe fn colours(&self, app: *mut c_void) -> *const u8 {
+        // SAFETY: the caller's promise. The pointer is to a constant, or into one of two kinds of shared
+        // boxes with their counts in front.
+        unsafe {
+            let theme = &*(self.theme)(app);
+            theme.address.add(match theme.kind {
+                0 => 0,
+                2 => 0x10,
+                _ => 0x70,
+            })
+        }
+    }
+
+    /// Does not return without memory, as Phoenix itself.
+    ///
+    /// # Safety
+    /// Phoenix has to free it.
+    unsafe fn allocate(&self, size: usize, align: usize) -> *mut c_void {
+        // SAFETY: the size is never 0.
+        let place = unsafe { (self.allocate)(size, align) };
+        if place.is_null() {
+            std::process::abort();
+        }
+        place
+    }
+
+    /// # Safety
+    /// Only while a page is being drawn, with that page's colours.
+    unsafe fn row(&self, row: &Row, colours: *const u8) -> Node {
+        // SAFETY: passed on.
+        unsafe {
+            let (id, node) = match row {
+                Row::Button {
+                    name,
+                    about,
+                    button,
+                } => {
+                    let end = self.button(button, colours);
+                    let (name, about) = (Text::new(name), Text::new(about));
+                    (button.id, (self.button_row)(&name, &about, end, colours))
+                }
+                Row::Line {
+                    id,
+                    name,
+                    about,
+                    ends,
+                } => {
+                    let end = self.ends(ends, colours);
+                    let (name, about) = (Text::new(name), Text::new(about));
+                    (*id, (self.button_row)(&name, &about, end, colours))
+                }
+                Row::Switch {
+                    id,
+                    name,
+                    about,
+                    on,
+                    message,
+                } => (*id, self.switch(name, about, *on, *message, colours)),
+            };
+            (self.row)(id.as_ptr(), id.len(), node)
+        }
+    }
+
+    /// Next to each other. A row puts what is at its end into another element, so it takes any.
+    ///
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn ends(&self, ends: &[End], colours: *const u8) -> Node {
+        // SAFETY: as for a line of buttons. The texts are constants.
+        unsafe {
+            let mut line = (self.gap)((self.flex)((self.node)()), (self.pixels)(8));
+            for end in ends {
+                let node = match end {
+                    End::Button(button) => self.button(button, colours),
+                    End::Text(text) => (self.text)(&Text::new(text), colours),
+                    End::Swatch(colour) => {
+                        let opaque = colour << 8 | 0xff;
+                        (self.note)(0x0f, OWN_COLOUR, opaque, &Text::new("■"), colours)
+                    }
+                };
+                line = (self.add)(line, node);
+            }
+            line
+        }
+    }
+
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn button(&self, button: &Button, colours: *const u8) -> Node {
+        let mut plain = MaybeUninit::<RawButton>::uninit();
+        let mut ready = MaybeUninit::<RawButton>::uninit();
+        // SAFETY: the same calls as for the buttons of Phoenix's own page. Each takes over what the one
+        // before it wrote.
+        unsafe {
+            let (id, label) = (button.id, Text::new(button.label));
+            (self.button)(plain.as_mut_ptr(), id.as_ptr(), id.len(), &label);
+            let look = plain.as_mut_ptr().cast::<u8>().add(BUTTON_LOOK);
+            look.write((!button.primary).into());
+            (self.button_message)(ready.as_mut_ptr(), plain.as_mut_ptr(), button.message);
+            (self.button_node)(ready.as_mut_ptr(), colours)
+        }
+    }
+
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn switch(
+        &self,
+        name: &'static str,
+        about: &'static str,
+        on: bool,
+        message: u8,
+        colours: *const u8,
+    ) -> Node {
+        // SAFETY: the arguments are those that Phoenix's own switches have, and all texts are constants.
+        unsafe {
+            let shared = self
+                .allocate(size_of::<Message>(), align_of::<Message>())
+                .cast::<Message>();
+            shared.write(Message {
+                strong: 1,
+                weak: 1,
+                value: message,
+            });
+            let (name, note) = (Text::new(name), Text::new(about));
+            let extras = Extras {
+                spoken_name: Text::NONE,
+                note,
+                unused: 0,
+                note_node: (self.note)(0x0f, 2, 0, &note, colours),
+                badge: [0; 2],
+                icon: 0xffff,
+            };
+            (self.switch)(
+                &name,
+                &name,
+                &extras,
+                on.into(),
+                0,
+                shared,
+                self.message_type,
+                colours,
+            )
+        }
+    }
+
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn block(&self, block: &Block, colours: *const u8) -> Node {
+        // SAFETY: as above. The list is allocated as Phoenix's own, which frees it.
+        unsafe {
+            match block {
+                Block::Title(text) => (self.title)(&Text::new(text), colours),
+                Block::Text(text) => (self.text)(&Text::new(text), colours),
+                Block::Buttons(buttons) => {
+                    let mut line = (self.gap)((self.flex)((self.node)()), (self.pixels)(8));
+                    for button in buttons {
+                        line = (self.add)(line, self.button(button, colours));
+                    }
+                    line
+                }
+                // An empty list would need no memory.
+                Block::Rows(rows) if rows.is_empty() => (self.node)(),
+                Block::Rows(rows) => {
+                    let size = rows.len() * size_of::<Node>();
+                    let list = self.allocate(size, align_of::<Node>()).cast::<Node>();
+                    for (place, row) in rows.iter().enumerate() {
+                        list.add(place).write(self.row(row, colours));
+                    }
+                    (self.group)(&[rows.len(), list.addr(), rows.len()])
+                }
+            }
+        }
+    }
+
+    /// An empty element whose children go one below the other.
+    ///
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn stack(&self, gap: u8) -> Node {
+        // SAFETY: as Phoenix's own page starts.
+        unsafe {
+            let node = (self.column)((self.flex)((self.node)()));
+            (self.gap)(node, (self.pixels)(gap))
+        }
+    }
+
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn content(&self, content: &Content, colours: *const u8) -> Node {
+        // SAFETY: passed on.
+        unsafe {
+            let mut page = self.stack(32);
+            for blocks in &content.sections {
+                let mut section = self.stack(8);
+                for block in blocks {
+                    section = (self.add)(section, self.block(block, colours));
+                }
+                page = (self.add)(page, section);
+            }
+            page
+        }
+    }
+}
+
+fn view() -> MutexGuard<'static, View> {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The tab that the page shows, or `None` for Phoenix's own page.
+pub fn open_tab() -> Option<Tab> {
+    view().tab
+}
+
+pub fn open(tab: Option<Tab>) {
+    view().open(tab);
+}
+
+pub fn phoenix_has_its_own() -> bool {
+    THEIRS.load(Ordering::Relaxed)
+}
+
+/// Memory from Phoenix's own allocator.
+///
+/// # Safety
+/// Only when the hooks are in. The size must not be 0, and Phoenix has to free it.
+pub unsafe fn allocate(size: usize, align: usize) -> *mut c_void {
+    match PARTS.get() {
+        // SAFETY: passed on.
+        Some(parts) => unsafe { parts.allocate(size, align) },
+        None => std::process::abort(),
+    }
+}
+
+/// Has the page and one more view drawn again.
+///
+/// # Safety
+/// `app` must be the app, and `other` a view of it.
+pub unsafe fn redraw(app: *mut c_void, other: [u32; 2]) {
+    let Some(parts) = PARTS.get() else { return };
+    let page = PAGE_VIEW.load(Ordering::Relaxed);
+    let halves = [page as u32, (page >> 32) as u32];
+    // SAFETY: the caller's promise. A view that is gone has no window to draw it.
+    unsafe {
+        (parts.redraw)(app, other[0], other[1]);
+        if page != 0 && halves != other {
+            (parts.redraw)(app, halves[0], halves[1]);
+        }
+    }
+}
+
+/// `None` if the page is Phoenix's own now.
+fn content() -> Option<Content> {
+    let view = *view();
+    let alone = !sidebar::is_on();
+    let tab = if alone {
+        view.tab.unwrap_or(Tab::General)
+    } else {
+        view.tab?
+    };
+    let mut shown = SHOWN.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    let known = shown.switches.known();
+    let nothing = Report::default();
+    let report = native::REPORT.get().unwrap_or(&nothing);
+    let content = Content::new(tab, &view, &known, report, alone);
+    shown.acts.clone_from(&content.acts);
+    Some(content)
+}
+
+/// Does what the click with this message is for. `None` if it isn't one of ours.
+fn carry_out(message: u8) -> Option<()> {
+    let place = usize::from(message.checked_sub(FIRST)?);
+    let mut shown = SHOWN.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    let act = *shown.acts.get(place)?;
+    let mut view = view();
+    view.asked = matches!(act, Act::AskReset | Act::AskDefaults);
+    match act {
+        Act::AskReset | Act::AskDefaults => {}
+        Act::Configure(plugin) => view.plugin = plugin,
+        Act::Turn(place, turn) => {
+            if let Err(error) = shown.switches.turn(place, turn) {
+                tracing::warn!(%error, ?place, "not set");
+            }
+        }
+        Act::Defaults(plugin) => {
+            if let Err(error) = shown.switches.clear(plugin) {
+                tracing::warn!(%error, plugin, "not back to the defaults");
+            }
+        }
+        Act::Edit(place) => {
+            if let Err(error) = shown.switches.write_out(place) {
+                tracing::warn!(%error, ?place, "not written for the user to change");
+            }
+            ask(Action::OpenConfig, &shown.folder);
+        }
+        Act::TestToast => crate::toasts::test(),
+        Act::Open(tab) => view.open(Some(tab)),
+        Act::Show(filter) => view.filter = filter,
+        Act::Flip(switch) => {
+            if let Err(error) = shown.switches.flip(switch) {
+                tracing::warn!(%error, ?switch, "not switched");
+            }
+        }
+        Act::Send(action) => {
+            shown.switches.forget();
+            ask(action, &shown.folder);
+        }
+    }
+    Some(())
+}
+
+fn ask(action: Action, folder: &Path) {
+    if !matches!(
+        action,
+        Action::Restart | Action::ResetConfig | Action::ResumeNormal
+    ) {
+        // Else the launcher's window would open behind Discord's. No harm if that fails.
+        // SAFETY: takes no pointers.
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    }
+    match action.request(folder) {
+        Ok(()) => tracing::info!(?action, "asked the launcher"),
+        Err(error) => tracing::warn!(%error, ?action, "could not ask the launcher"),
+    }
+}
+
+/// # Safety
+/// Only Phoenix calls this and the next three, in the place of its own functions and with their arguments.
+unsafe extern "C-unwind" fn allowed(page: u8, account: u64) -> bool {
+    // SAFETY: `InlineHook` stores the original, which has this signature, before the detour can run.
+    let original: Allowed = unsafe { std::mem::transmute(ALLOWED.load(Ordering::Acquire)) };
+    // SAFETY: the caller's own arguments.
+    let theirs = unsafe { original(page, account) };
+    if page != PAGE {
+        return theirs;
+    }
+    THEIRS.store(theirs, Ordering::Relaxed);
+    true
+}
+
+/// # Safety
+/// As [`allowed`].
+unsafe extern "C-unwind" fn name(out: *mut Text, page: u8) -> *mut Text {
+    if page == PAGE {
+        let title = match GUARD.run(open_tab) {
+            Some(None) if sidebar::is_on() => "Phoenix",
+            _ => TITLE,
+        };
+        // SAFETY: the caller's place for the result.
+        unsafe { out.write(Text::new(title)) };
+        return out;
+    }
+    // SAFETY: as in `allowed`.
+    let original: Name = unsafe { std::mem::transmute(NAME.load(Ordering::Acquire)) };
+    // SAFETY: the caller's own arguments.
+    unsafe { original(out, page) }
+}
+
+/// # Safety
+/// As [`allowed`].
+unsafe extern "C-unwind" fn render(page: *const c_void, context: *const Context) -> Node {
+    // SAFETY: as in `allowed`.
+    let original: Render = unsafe { std::mem::transmute(RENDER.load(Ordering::Acquire)) };
+    // SAFETY: the caller's argument, which has these fields.
+    let (app, [index, version]) = unsafe { ((*context).app, (*context).view) };
+    PAGE_VIEW.store(
+        u64::from(index) | u64::from(version) << 32,
+        Ordering::Relaxed,
+    );
+    let content = GUARD.run(|| {
+        let content = content()?;
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("Phoenix draws the pawcord page"));
+        Some(content)
+    });
+    let (Some(Some(content)), Some(parts)) = (content, PARTS.get()) else {
+        // SAFETY: the caller's own arguments.
+        return unsafe { original(page, context) };
+    };
+    // SAFETY: Phoenix is drawing this page in this app.
+    unsafe {
+        let ours = parts.content(&content, parts.colours(app));
+        if phoenix_has_its_own() && !sidebar::is_on() {
+            (parts.add)(ours, original(page, context))
+        } else {
+            ours
+        }
+    }
+}
+
+/// # Safety
+/// As [`allowed`].
+unsafe extern "C-unwind" fn message(phase: u8, click: *const Click) -> usize {
+    // SAFETY: the caller's argument, which has these fields.
+    let (app, page, sent) = unsafe { ((*click).app, (*click).page, (*click).message) };
+    if sent >= FIRST {
+        GUARD.run(|| carry_out(sent));
+        // SAFETY: the app that sends the click, and the numbers of the view that it goes to.
+        unsafe { redraw(app, *page) };
+        return 0; // No error. Phoenix knows no such message.
+    }
+    // SAFETY: as in `allowed`.
+    let original: Handler = unsafe { std::mem::transmute(MESSAGE.load(Ordering::Acquire)) };
+    // SAFETY: the caller's own arguments.
+    unsafe { original(phase, click) }
+}

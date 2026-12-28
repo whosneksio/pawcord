@@ -1,0 +1,23 @@
+id = "snippets"
+name = "Snippets"
+version = "1.0.0"
+author = "pawcord"
+description = "Writes long texts for short names, such as ;addr."
+
+[interests]
+requests = [
+  { method = "POST", path = "/channels/*/messages", body = true },
+  { method = "PATCH", path = "/channels/*/messages/*", body = true },
+]
+
+[settings.snippets]
+type = "list"
+label = "Snippets"
+description = "Each is name => text. In the text, \\n is a new line."
+default = []
+
+[settings.prefix]
+type = "string"
+label = "Prefix"
+description = "What stands before a name in a message."
+default = ";"

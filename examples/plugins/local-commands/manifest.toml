@@ -1,0 +1,14 @@
+id = "local-commands"
+name = "Local Commands"
+version = "1.0.0"
+author = "pawcord"
+description = "Commands such as .note and .remind, which nobody else sees."
+
+[interests]
+requests = [{ method = "POST", path = "/channels/*/messages", body = true }]
+
+[settings.prefix]
+type = "string"
+label = "Prefix"
+description = "What a command starts with."
+default = "."

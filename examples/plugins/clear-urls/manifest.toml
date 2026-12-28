@@ -1,0 +1,23 @@
+id = "clear-urls"
+name = "Clear URLs"
+version = "1.0.0"
+author = "pawcord"
+description = "Removes tracking from links in messages."
+
+[interests]
+requests = [
+  { method = "POST", path = "/channels/*/messages", body = true },
+  { method = "PATCH", path = "/channels/*/messages/*", body = true },
+]
+responses = [{ method = "GET", path = "/channels/*/messages" }]
+
+[settings.clean_history]
+type = "bool"
+label = "Also clean links of others when loading a channel"
+default = false
+
+[settings.extra]
+type = "string"
+label = "More parameters to remove"
+description = "Names with commas between them."
+default = ""

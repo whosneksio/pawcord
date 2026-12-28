@@ -1,0 +1,109 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use pawcord_plugin_api::theme::Theme;
+use pawcord_plugins::PluginConfigs;
+use serde::Deserialize;
+
+/// Written when there is no file yet. It has to say the same as the defaults.
+pub const TEMPLATE: &str = r##"# The proxy's port on this computer. 0 lets Windows pick a free one.
+port = 0
+
+# Phoenix's program, if it isn't in the usual place.
+# phoenix = 'C:\Users\me\AppData\Local\Discord\phoenix-2.0.0\Discord.exe'
+
+[general]
+# Writes more to pawcord.log.
+debug = false
+# Lets plugins of your own with unsafe = true in their manifest see and change everything, your login too.
+# Each also needs allow_unsafe = true below its [user-plugins.<id>].
+allow_unsafe_plugins = false
+
+# Drops Discord's tracking requests.
+[plugins.NoTrack]
+enabled = true
+
+# Others don't see that you are typing.
+[plugins.SilentTyping]
+enabled = true
+
+# Keeps deleted messages and shows earlier versions of edited ones.
+[plugins.MessageLogger]
+enabled = true
+# Saves them for this many days, encrypted for your Windows account. Otherwise a restart forgets them. These are
+# messages that others have deleted, so think about whether you want that. Restart pawcord after a change.
+persist = false
+persist_days = 30
+
+# Reports the account as one that may use Phoenix.
+[plugins.PhoenixAccess]
+enabled = false
+
+# Colours for Phoenix's dark themes. Restart Phoenix after a change.
+[theme]
+# preset = "plum"            # black, moss, plum, abyss or ember
+# tint = "#6b3a62"           # the hue of backgrounds and texts
+# accent = "#c45ca4"         # buttons and the like
+# brightness = 0.8           # of backgrounds: 1 as they are, 0 black
+
+# Single colours by Phoenix's own names.
+[theme.colors]
+# background-base-lower = "#1b1420"
+"##;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub port: u16,
+    pub phoenix: Option<PathBuf>,
+    /// Only checked here. The payload reads it again at each start of Phoenix.
+    pub theme: Theme,
+    pub general: General,
+    pub plugins: PluginConfigs,
+    /// Of the plugins in the `plugins` folder.
+    #[serde(rename = "user-plugins")]
+    pub user_plugins: PluginConfigs,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct General {
+    pub debug: bool,
+    /// Without it, no user plugin gets unsafe access, whatever its own table says.
+    pub allow_unsafe_plugins: bool,
+}
+
+pub fn load(file: &Path) -> Result<Config> {
+    let text = match std::fs::read_to_string(file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::write(file, TEMPLATE)
+                .with_context(|| format!("could not write {}", file.display()))?;
+            TEMPLATE.to_owned()
+        }
+        text => text.with_context(|| format!("could not read {}", file.display()))?,
+    };
+    toml::from_str(&text).with_context(|| format!("a mistake in {}", file.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_template_says_what_the_defaults_are() {
+        let config: Config = toml::from_str(TEMPLATE).unwrap();
+        assert_eq!((config.port, &config.phoenix), (0, &None));
+        assert_eq!(config.theme, Theme::default());
+        assert!(!config.general.debug);
+        assert!(!config.general.allow_unsafe_plugins);
+        let names = |plugins| -> Vec<_> {
+            pawcord_plugins::all(plugins, None)
+                .unwrap()
+                .iter()
+                .map(|(plugin, on)| (plugin.name(), *on))
+                .collect()
+        };
+        assert_eq!(names(&config.plugins), names(&PluginConfigs::new()));
+        assert!(toml::from_str::<Config>("prot = 1").is_err());
+    }
+}

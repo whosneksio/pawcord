@@ -1,0 +1,9 @@
+id = "keyword-notify"
+name = "Keyword Notify"
+version = "1.1.0"
+author = "pawcord"
+description = "Tells you when someone writes one of your keywords."
+permissions = ["inject_events", "current_user"]
+
+[interests]
+events = ["MESSAGE_CREATE"]

@@ -1,0 +1,43 @@
+[package]
+name = "pawcord-launcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "pawcord_launcher"
+
+[[bin]]
+name = "pawcord"
+path = "src/main.rs"
+
+[dependencies]
+pawcord-cert.workspace = true
+pawcord-hooks.workspace = true
+pawcord-plugin-api.workspace = true
+pawcord-plugins.workspace = true
+pawcord-proxy.workspace = true
+pawcord-user-plugins.workspace = true
+anyhow.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows = { workspace = true, features = [
+  "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography",
+  "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation",
+  "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+# Has cargo build the DLL that the injection test loads.
+pawcord-payload = { path = "../payload" }
+rustls-platform-verifier.workspace = true
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

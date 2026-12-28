@@ -1,0 +1,52 @@
+# Tells whether pawcord's native hooks still fit the newest Phoenix.
+#
+# It needs the repository variable PHOENIX_URL: where to get Phoenix as a .zip or .nupkg with Discord.exe in it, or
+# Discord.exe itself. Without the variable, the scheduled run does nothing. Phoenix is only read, never started.
+name: Phoenix
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Another Phoenix than the one of PHOENIX_URL
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  hooks:
+    if: ${{ inputs.url != '' || vars.PHOENIX_URL != '' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get Phoenix
+        shell: pwsh
+        env:
+          URL: ${{ inputs.url || vars.PHOENIX_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'phoenix')
+          $file = Join-Path $folder 'download'
+          curl.exe --fail --location --silent --show-error --proto '=https' --output $file $env:URL
+          if ($LASTEXITCODE) { throw 'the download failed' }
+          $start = [IO.File]::ReadAllBytes($file)[0..1]
+          if ($start[0] -eq 0x4D -and $start[1] -eq 0x5A) {
+            $program = Join-Path $folder 'Discord.exe'
+            Move-Item $file $program
+          } else {
+            Move-Item $file "$file.zip"
+            Expand-Archive "$file.zip" (Join-Path $folder 'files')
+            $found = Get-ChildItem $folder -Recurse -Filter Discord.exe | Sort-Object Length -Descending
+            if (-not $found) { throw 'there is no Discord.exe in it' }
+            $program = $found[0].FullName
+          }
+          "SHA-256 of Discord.exe: $((Get-FileHash $program).Hash)" >> $env:GITHUB_STEP_SUMMARY
+          "PHOENIX=$program" >> $env:GITHUB_ENV
+
+      - name: Look for every function
+        run: cargo test --release -p pawcord-payload --lib -- --ignored --nocapture every_function_is_in_this_phoenix

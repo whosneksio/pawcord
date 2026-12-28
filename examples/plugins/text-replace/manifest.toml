@@ -1,0 +1,32 @@
+id = "text-replace"
+name = "Text Replace"
+version = "1.0.0"
+author = "pawcord"
+description = "Replaces text in the messages you send."
+
+[interests]
+requests = [
+  { method = "POST", path = "/channels/*/messages", body = true },
+  { method = "PATCH", path = "/channels/*/messages/*", body = true },
+]
+
+[settings.rules]
+type = "string"
+label = "Rules"
+description = "One a line: text => new text, or /regex/flags => new text with $1. Lines with # are comments."
+default = ""
+multiline = true
+
+[settings.skip_code]
+type = "bool"
+label = "Leave code blocks alone"
+default = true
+
+[settings.longest]
+type = "number"
+label = "Longest message"
+description = "Messages with more characters are left alone."
+default = 4000
+min = 100
+max = 4000
+step = 100

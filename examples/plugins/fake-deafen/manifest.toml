@@ -1,0 +1,18 @@
+id = "fake-deafen"
+name = "Fake Deafen"
+version = "1.0.0"
+author = "pawcord"
+description = "Others see you as deafened or muted, whatever you are."
+
+[interests]
+client_ops = [4]
+
+[settings.deafened]
+type = "bool"
+label = "Show me as deafened"
+default = true
+
+[settings.muted]
+type = "bool"
+label = "Show me as muted"
+default = true

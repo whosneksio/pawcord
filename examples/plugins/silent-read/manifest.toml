@@ -1,0 +1,16 @@
+id = "silent-read"
+name = "Silent Read"
+version = "1.0.0"
+author = "pawcord"
+description = "Reading a channel is not reported to Discord."
+
+[interests]
+requests = [
+  { method = "POST", path = "/channels/*/messages/*/ack" },
+]
+
+[settings.report_in]
+type = "list"
+label = "Channels where reading is reported"
+description = "Ids of channels. Your other devices show all others as unread until you read them there."
+default = []

@@ -1,0 +1,14 @@
+{"kind":"event","name":"MESSAGE_CREATE","data":{"id":"1001","channel_id":"7","type":0,"flags":0,"content":"Hello from Ann, see https://example.com/?utm_source=x","author":{"id":"2","username":"ann","global_name":"Ann","discriminator":"0","avatar":null},"timestamp":"2026-12-01T12:00:00.000000+00:00","edited_timestamp":null,"tts":false,"pinned":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"guild_id":"4"}}
+{"kind":"event","name":"MESSAGE_UPDATE","data":{"id":"1001","channel_id":"7","type":0,"flags":0,"content":"Hello from Ann, edited","author":{"id":"2","username":"ann","global_name":"Ann","discriminator":"0","avatar":null},"timestamp":"2026-12-01T12:00:00.000000+00:00","edited_timestamp":null,"tts":false,"pinned":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"guild_id":"4"}}
+{"kind":"event","name":"MESSAGE_DELETE","data":{"id":"1001","channel_id":"7","guild_id":"4"}}
+{"kind":"event","name":"TYPING_START","data":{"channel_id":"7","guild_id":"4","user_id":"2","timestamp":1796126400}}
+{"kind":"event","name":"PRESENCE_UPDATE","data":{"user":{"id":"2"},"guild_id":"4","status":"idle","activities":[]}}
+{"kind":"request","method":"POST","path":"/channels/7/messages","json":{"content":"HELLO ALL","nonce":"5","tts":false,"flags":0}}
+{"kind":"request","method":"PATCH","path":"/channels/7/messages/1002","json":{"content":"hello, edited"}}
+{"kind":"request","method":"DELETE","path":"/channels/7/messages/1002","json":null}
+{"kind":"request","method":"POST","path":"/channels/7/typing","json":null}
+{"kind":"request","method":"POST","path":"/channels/7/messages/1001/ack","json":{"token":null}}
+{"kind":"request","method":"POST","path":"/channels/7/attachments","json":{"files":[{"filename":"holiday.png","file_size":1000,"id":"1"}]}}
+{"kind":"response","method":"GET","path":"/channels/7/messages","query":"limit=50","body":[{"id":"1001","channel_id":"7","type":0,"flags":0,"content":"Hello from Ann","author":{"id":"2","username":"ann","global_name":"Ann","discriminator":"0","avatar":null},"timestamp":"2026-12-01T12:00:00.000000+00:00","edited_timestamp":null,"tts":false,"pinned":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[]},{"id":"1000","channel_id":"7","type":0,"flags":0,"content":"An older one","author":{"id":"2","username":"ann","global_name":"Ann","discriminator":"0","avatar":null},"timestamp":"2026-12-01T12:00:00.000000+00:00","edited_timestamp":null,"tts":false,"pinned":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[]}]}
+{"kind":"response","method":"GET","path":"/users/@me","body":{"id":"1","username":"you","global_name":"You"}}
+{"kind":"op","op":4,"data":{"guild_id":"4","channel_id":"9","self_mute":false,"self_deaf":false,"self_video":false}}

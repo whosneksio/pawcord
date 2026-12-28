@@ -1,0 +1,7 @@
+/target
+/dist
+*.log
+.claude
+/docs-site/
+
+old.md
