@@ -19,9 +19,11 @@ use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use pawcord_hooks::{Detour, HookGuard, Resolved, Strategy, Target};
-use pawcord_plugin_api::page::Action;
+use pawcord_plugin_api::page::{Action, STATE_FILE};
 use pawcord_scanner::{Fingerprint, PeImage, Rva, Scanner, Tolerance};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 
@@ -1116,15 +1118,54 @@ fn carry_out(place: Place, message: u8) -> Option<Next> {
         Act::Send(action) => {
             shown.switches.forget();
             ask(action, &shown.folder);
+            if action == Action::ReloadPlugins {
+                draw_news(shown.folder.join(STATE_FILE));
+            }
         }
     }
     Some(next)
 }
 
+/// For a while, has the page drawn again whenever the launcher has news for it. Else it would show them only after
+/// the next click.
+fn draw_news(state: PathBuf) {
+    const LONGEST: Duration = Duration::from_secs(20);
+    // The way to the UI thread is that of Quick CSS.
+    if !crate::quick::shown().live {
+        return;
+    }
+    let written = move || {
+        std::fs::metadata(&state)
+            .and_then(|file| file.modified())
+            .ok()
+    };
+    let mut last = written();
+    let spawned = thread::Builder::new()
+        .name("pawcord news".into())
+        .spawn(move || {
+            let start = Instant::now();
+            while start.elapsed() < LONGEST {
+                thread::sleep(Duration::from_millis(200));
+                let now = written();
+                if now != last {
+                    last = now;
+                    crate::toasts::on_ui_thread(crate::quick::redraw);
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "the page shows the reloaded plugins after the next click");
+    }
+}
+
 pub fn ask(action: Action, folder: &Path) {
     if !matches!(
         action,
-        Action::Restart | Action::ResetConfig | Action::ResumeNormal | Action::ClearMessages
+        Action::Restart
+            | Action::ResetConfig
+            | Action::ResumeNormal
+            | Action::ClearMessages
+            | Action::ReloadPlugins
     ) {
         // Else the launcher's window would open behind Discord's. No harm if that fails.
         // SAFETY: takes no pointers.

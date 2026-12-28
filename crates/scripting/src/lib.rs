@@ -20,8 +20,8 @@ mod storage;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use pawcord_plugin_api::page::{ALLOW_UNSAFE_PLUGINS, GENERAL, SettingInfo, USER_PLUGINS};
@@ -29,8 +29,8 @@ use pawcord_plugin_api::{Plugin, PluginConfig};
 
 use fetch::Fetcher;
 pub use log_text::plain;
-use manifest::Permission;
-use names::{Names, SharedNames};
+use manifest::{Manifest, Permission};
+use names::Names;
 pub use plugin::{Approval, Status};
 use plugin::{Places, Shared, UserPlugin};
 
@@ -50,12 +50,45 @@ type SharedFetcher = Arc<OnceLock<Fetcher>>;
 
 /// The user's plugins. Dropping it stops them.
 pub struct UserPlugins {
-    plugins: Arc<Vec<Arc<UserPlugin>>>,
-    fetcher: SharedFetcher,
-    names: SharedNames,
-    config: PathBuf,
-    held: Arc<AtomicBool>,
+    /// pawcord's folder.
+    data: PathBuf,
+    /// The folder of the only plugin, see [`load_one`].
+    only: Option<PathBuf>,
+    shared: Shared,
+    /// Replaced as a whole by [`Self::reload_all`].
+    loaded: Arc<RwLock<Arc<Loaded>>>,
+}
+
+#[derive(Default)]
+struct Loaded {
+    plugins: Vec<Arc<UserPlugin>>,
+    /// The folder of each that was left out, and why.
     broken: Vec<(String, String)>,
+}
+
+impl Loaded {
+    /// Nothing is kept about names while no plugin may ask for them.
+    fn wants_names(&self) -> bool {
+        let mut plugins = self.plugins.iter();
+        plugins.any(|plugin| plugin.manifest().may(Permission::Names))
+    }
+
+    fn find(&self, id: &str) -> Option<&Arc<UserPlugin>> {
+        self.plugins.iter().find(|plugin| plugin.id() == id)
+    }
+}
+
+/// What [`UserPlugins::reload_all`] has found.
+pub struct Reloaded {
+    /// For the proxy, in the place of all that it had from here.
+    pub plugins: Vec<Arc<dyn Plugin>>,
+    /// The names of those that were not there before.
+    pub new: Vec<String>,
+    /// How many there are, and how many were left out.
+    pub all: usize,
+    pub broken: usize,
+    /// Whether one of them asks for the user's id or for names, which come with the next login only.
+    pub needs_login: bool,
 }
 
 /// Finds the plugins in `plugins` below `data`. One with a wrong manifest is left out with a message in
@@ -71,14 +104,7 @@ pub fn load(data: &Path, configs: &PluginConfigs, allow_unsafe_plugins: bool) ->
             tracing::warn!(%error, "could not write {}", types.display());
         }
     }
-    let mut folders: Vec<PathBuf> = std::fs::read_dir(&folder)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|path| path.is_dir())
-        .collect();
-    folders.sort();
-    load_folders(data, folders, configs, allow_unsafe_plugins)
+    UserPlugins::new(data, None, configs, allow_unsafe_plugins)
 }
 
 /// Only the plugin in this folder, wherever it is. `data` is for its storage, its toasts and `config.toml`.
@@ -88,18 +114,27 @@ pub fn load_one(
     configs: &PluginConfigs,
     allow_unsafe_plugins: bool,
 ) -> UserPlugins {
-    load_folders(data, vec![folder.to_owned()], configs, allow_unsafe_plugins)
+    UserPlugins::new(data, Some(folder), configs, allow_unsafe_plugins)
+}
+
+fn folders(data: &Path) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(data.join("plugins"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    folders.sort();
+    folders
 }
 
 fn load_folders(
     data: &Path,
     folders: Vec<PathBuf>,
+    shared: &Shared,
     configs: &PluginConfigs,
     allow_unsafe_plugins: bool,
-) -> UserPlugins {
-    let fetcher = SharedFetcher::default();
-    let names = SharedNames::default();
-    let held = Arc::new(AtomicBool::new(false));
+) -> Loaded {
     let mut plugins = Vec::new();
     let mut broken = Vec::new();
     for folder in folders {
@@ -122,11 +157,7 @@ fn load_folders(
                         home: data.to_owned(),
                         storage: data.join("plugin-data").join(&manifest.id),
                     },
-                    Shared {
-                        fetcher: fetcher.clone(),
-                        names: names.clone(),
-                        held: held.clone(),
-                    },
+                    shared.clone(),
                     manifest,
                     config,
                     allow_unsafe_plugins,
@@ -144,104 +175,189 @@ fn load_folders(
             tracing::warn!("the settings have a user plugin {id}, but there is none that works");
         }
     }
-    UserPlugins {
-        plugins: Arc::new(plugins),
-        fetcher,
-        names,
-        config: data.join("config.toml"),
-        held,
-        broken,
-    }
+    Loaded { plugins, broken }
 }
 
 impl UserPlugins {
+    fn new(
+        data: &Path,
+        only: Option<&Path>,
+        configs: &PluginConfigs,
+        allow_unsafe_plugins: bool,
+    ) -> Self {
+        let new = Self {
+            data: data.to_owned(),
+            only: only.map(Into::into),
+            shared: Shared::default(),
+            loaded: Arc::default(),
+        };
+        new.replace(new.read(configs, allow_unsafe_plugins));
+        new
+    }
+
+    /// The plugins that are there now, not started yet.
+    fn read(&self, configs: &PluginConfigs, allow_unsafe_plugins: bool) -> Loaded {
+        let folders = match &self.only {
+            Some(folder) => vec![folder.clone()],
+            None => folders(&self.data),
+        };
+        load_folders(
+            &self.data,
+            folders,
+            &self.shared,
+            configs,
+            allow_unsafe_plugins,
+        )
+    }
+
+    fn loaded(&self) -> Arc<Loaded> {
+        current(&self.loaded)
+    }
+
+    fn replace(&self, new: Loaded) {
+        let mut loaded = self
+            .loaded
+            .write()
+            .unwrap_or_else(|broken| broken.into_inner());
+        *loaded = Arc::new(new);
+    }
+
+    fn config(&self) -> PathBuf {
+        self.data.join("config.toml")
+    }
+
     /// Adds them behind the built-in ones, and from now on follows changes of the files and settings.
     pub fn join(&self, mut others: Vec<Arc<dyn Plugin>>) -> Vec<Arc<dyn Plugin>> {
-        // First, so that the others find what is new in an event they are called for. Nothing is kept
-        // while no plugin may ask for it.
-        if self
-            .plugins
-            .iter()
-            .any(|plugin| plugin.manifest().may(Permission::Names))
-        {
-            others.push(Arc::new(Names::keeper(self.names.clone())));
-        }
-        others.extend(self.plugins.iter().map(|plugin| plugin.clone() as _));
-        if !self.plugins.is_empty() {
-            let (plugins, config) = (Arc::downgrade(&self.plugins), self.config.clone());
-            std::thread::spawn(move || {
-                let mut last = None;
-                loop {
-                    std::thread::sleep(PAUSE);
-                    let Some(plugins) = plugins.upgrade() else {
-                        return;
-                    };
-                    follow(&plugins, &config, &mut last);
-                }
-            });
-        }
+        others.extend(self.for_proxy());
+        let (loaded, config) = (Arc::downgrade(&self.loaded), self.config());
+        std::thread::spawn(move || {
+            let mut last = None;
+            loop {
+                std::thread::sleep(PAUSE);
+                let Some(loaded) = loaded.upgrade() else {
+                    return;
+                };
+                follow(&current(&loaded).plugins, &config, &mut last);
+            }
+        });
         others
+    }
+
+    fn for_proxy(&self) -> Vec<Arc<dyn Plugin>> {
+        let loaded = self.loaded();
+        let mut all: Vec<Arc<dyn Plugin>> = Vec::new();
+        // First, so that the others find what is new in an event they are called for.
+        if loaded.wants_names() {
+            all.push(Arc::new(Names::keeper(self.shared.names.clone())));
+        }
+        all.extend(loaded.plugins.iter().map(|plugin| plugin.clone() as _));
+        all
+    }
+
+    /// Stops all plugins and looks at the folder anew, so that it also finds new ones, and what has changed in the
+    /// manifests. The proxy has to start what this returns. Waits for scripts that stop. If `config.toml` can't be
+    /// read, nothing happens.
+    pub fn reload_all(&self) -> Result<Reloaded, String> {
+        let (configs, allow_unsafe_plugins) = read_configs(&self.config())?;
+        let old = self.loaded();
+        for plugin in &old.plugins {
+            plugin.retire();
+        }
+        let new = self.read(&configs, allow_unsafe_plugins);
+        let knows_user = self
+            .shared
+            .user
+            .lock()
+            .unwrap_or_else(|broken| broken.into_inner())
+            .is_some();
+        let wants_user = |plugin: &Arc<UserPlugin>| plugin.manifest().may(Permission::CurrentUser);
+        let found = Reloaded {
+            plugins: Vec::new(),
+            new: (new.plugins.iter())
+                .filter(|plugin| old.find(plugin.id()).is_none())
+                .map(|plugin| plugin.manifest().name.clone())
+                .collect(),
+            all: new.plugins.len(),
+            broken: new.broken.len(),
+            needs_login: (new.wants_names() && !old.wants_names())
+                || (!knows_user && new.plugins.iter().any(wants_user)),
+        };
+        self.replace(new);
+        Ok(Reloaded {
+            plugins: self.for_proxy(),
+            ..found
+        })
     }
 
     /// While this is `true`, none of them runs, whatever `config.toml` says. Those that run are stopped soon.
     pub fn hold(&self, held: bool) {
-        self.held.store(held, Ordering::Relaxed);
+        self.shared.held.store(held, Ordering::Relaxed);
     }
 
     /// Id, manifest and status of each, for a settings page.
-    pub fn list(&self) -> impl Iterator<Item = (&'static str, &manifest::Manifest, Status)> {
-        self.plugins
-            .iter()
-            .map(|plugin| (plugin.id(), plugin.manifest(), plugin.status()))
+    pub fn list(&self) -> impl Iterator<Item = (&'static str, Arc<Manifest>, Status)> {
+        let plugins = self.loaded().plugins.clone();
+        plugins
+            .into_iter()
+            .map(|plugin| (plugin.id(), plugin.manifest().clone(), plugin.status()))
     }
 
     /// How often the script that runs has failed or taken too long.
     pub fn mistakes(&self, id: &str) -> u32 {
-        let found = self.plugins.iter().find(|plugin| plugin.id() == id);
-        found.map_or(0, |plugin| plugin.mistakes())
+        let loaded = self.loaded();
+        loaded.find(id).map_or(0, |plugin| plugin.mistakes())
     }
 
     /// The settings of a plugin, and whether its script may define more once it runs.
     pub fn settings(&self, id: &str) -> (Vec<SettingInfo>, bool) {
-        let found = self.plugins.iter().find(|plugin| plugin.id() == id);
+        let loaded = self.loaded();
+        let found = loaded.find(id);
         found.map(|plugin| plugin.settings()).unwrap_or_default()
     }
 
     /// Whether some that are on have not been started yet.
     pub fn starting(&self) -> bool {
-        self.plugins.iter().any(|plugin| plugin.is_starting())
+        let loaded = self.loaded();
+        loaded.plugins.iter().any(|plugin| plugin.is_starting())
     }
 
     /// Whether the plugin asks for unsafe access, as of its files that were read last.
     pub fn is_unsafe(&self, id: &str) -> bool {
-        self.plugins
-            .iter()
-            .any(|plugin| plugin.id() == id && plugin.is_unsafe())
+        let loaded = self.loaded();
+        loaded.find(id).is_some_and(|plugin| plugin.is_unsafe())
     }
 
     /// The folder of each that was left out, and why.
-    pub fn broken(&self) -> &[(String, String)] {
-        &self.broken
+    pub fn broken(&self) -> Vec<(String, String)> {
+        self.loaded().broken.clone()
     }
 
     /// Loads one again from its files. Returns whether there is one.
     pub fn reload(&self, id: &str) -> bool {
-        let found = self.plugins.iter().find(|plugin| plugin.id() == id);
+        let loaded = self.loaded();
+        let found = loaded.find(id);
         found.inspect(|plugin| plugin.reload()).is_some()
     }
 
     /// For tests: how `http.fetch` reaches its hosts. Works only before the first use.
     pub fn fetch_with(&self, fetcher: Fetcher) {
-        let _ = self.fetcher.set(fetcher);
+        let _ = self.shared.fetcher.set(fetcher);
     }
 }
 
 impl Drop for UserPlugins {
     fn drop(&mut self) {
-        for plugin in self.plugins.iter() {
+        for plugin in &self.loaded().plugins {
             plugin.stop();
         }
     }
+}
+
+fn current(loaded: &RwLock<Arc<Loaded>>) -> Arc<Loaded> {
+    loaded
+        .read()
+        .unwrap_or_else(|broken| broken.into_inner())
+        .clone()
 }
 
 /// While `config.toml` can't be read, the last settings stay.

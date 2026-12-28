@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, Role, WebSoc
 use crate::BoxError;
 use crate::codec::{CodecError, Compression, StreamDecoder, StreamEncoder};
 use crate::http_flow::{Body, Flow, strip_hop_headers};
-use crate::registry::{Dispatched, Registry};
+use crate::registry::{Dispatched, Next, Registry};
 
 const IDENTIFY_READY: &str = "READY";
 const OP_DISPATCH: u64 = 0;
@@ -298,8 +298,8 @@ struct Outgoing<'a> {
 struct Held {
     number: u64,
     event: DispatchEvent,
-    /// The plugins from here on still have to see it.
-    next: usize,
+    /// The plugins that still have to see it.
+    next: Next,
     ready: bool,
 }
 
@@ -382,7 +382,7 @@ impl Session {
         if !wanted {
             return self.place(event);
         }
-        match self.registry.dispatch(event.clone(), 0) {
+        match self.registry.dispatch(event.clone(), Next::default()) {
             Dispatched::Unchanged if self.held.is_empty() => Ok(self.write(text)?),
             Dispatched::Unchanged => self.place(event),
             Dispatched::Changed(event) => self.place(event),
@@ -405,7 +405,7 @@ impl Session {
             queue.push_back(Held {
                 number: self.next_number,
                 event,
-                next: 0,
+                next: Next::default(),
                 ready: true,
             });
             return Ok(());
@@ -413,7 +413,7 @@ impl Session {
         self.write_event(&event)
     }
 
-    fn hold(&mut self, event: DispatchEvent, future: BoxFuture<Option<Value>>, next: usize) {
+    fn hold(&mut self, event: DispatchEvent, future: BoxFuture<Option<Value>>, next: Next) {
         self.next_number += 1;
         let number = self.next_number;
         // Without a channel there is nothing it could be out of order with.
@@ -469,7 +469,10 @@ impl Session {
                 held.event.data = data;
                 held.ready = true;
                 // A second plugin may change or drop it, but not hold it again.
-                match self.registry.dispatch(held.event.clone(), held.next) {
+                match self
+                    .registry
+                    .dispatch(held.event.clone(), held.next.clone())
+                {
                     Dispatched::Changed(event) => held.event = event,
                     Dispatched::Drop => drop(queue.remove(at)),
                     Dispatched::Unchanged | Dispatched::Deferred { .. } => {}

@@ -10,13 +10,14 @@ use pawcord_plugin_api::page::{Action, BrokenPlugin, PageState, UserPluginInfo, 
 use pawcord_plugin_api::theme::CONFIG_FILE;
 use pawcord_plugin_api::toast::{Level, Toast};
 use pawcord_plugin_api::{Plugin, css};
-use pawcord_scripting::{Status, UserPlugins};
+use pawcord_scripting::manifest::Manifest;
+use pawcord_scripting::{Reloaded, Status, UserPlugins};
 use time::OffsetDateTime;
 
 use crate::config;
 
 pub fn state(plugins: &UserPlugins) -> PageState {
-    let info = |(id, manifest, status): (&str, &pawcord_scripting::manifest::Manifest, _)| {
+    let info = |(id, manifest, status): (&str, Arc<Manifest>, _)| {
         let needs_unsafe_approval = matches!(status, Status::Blocked(_));
         let (settings, more) = plugins.settings(id);
         UserPluginInfo {
@@ -49,7 +50,11 @@ pub fn state(plugins: &UserPlugins) -> PageState {
 /// Does what a button asks for, except those that restart Phoenix or that a plugin has to do.
 pub fn act(action: Action, data: &Path) -> Result<()> {
     match action {
-        Action::Restart | Action::ResumeNormal | Action::SafeMode | Action::ClearMessages => {}
+        Action::Restart
+        | Action::ResumeNormal
+        | Action::SafeMode
+        | Action::ClearMessages
+        | Action::ReloadPlugins => {}
         // Not the program for .toml files, since many computers have none.
         Action::OpenConfig => open("notepad.exe", &data.join(CONFIG_FILE))?,
         Action::OpenPlugins => {
@@ -82,6 +87,35 @@ pub fn clear(action: Action, built_in: &[Arc<dyn Plugin>]) -> Option<Result<Toas
     let plugin = built_in.iter().find(|plugin| plugin.name() == info.name)?;
     let done = Toast::new(Level::Success, &format!("{}: history cleared", info.name));
     Some(plugin.clear().map(|()| done).map_err(Into::into))
+}
+
+/// What to tell the user after their plugins were loaded again. `failed` of them are on, but don't run.
+pub fn reloaded(found: &Reloaded, failed: usize) -> Toast {
+    let mut says = vec![match found.all {
+        1 => "1 plugin.".to_owned(),
+        all => format!("{all} plugins."),
+    }];
+    if !found.new.is_empty() {
+        says.push(format!("New: {}.", found.new.join(", ")));
+    }
+    if failed > 0 {
+        says.push(format!("Not running: {failed}."));
+    }
+    if found.broken > 0 {
+        says.push(format!("Left out: {}.", found.broken));
+    }
+    if found.needs_login {
+        says.push("Restart Discord for names and your user id.".to_owned());
+    }
+    let level = if failed + found.broken > 0 {
+        Level::Warn
+    } else {
+        Level::Success
+    };
+    Toast {
+        body: Some(says.join(" ")),
+        ..Toast::new(level, "Plugins reloaded")
+    }
 }
 
 /// The file with the user's own colours, made if it isn't there.
@@ -152,6 +186,27 @@ mod tests {
         let toast = clear(Action::ClearMessages, &built_in).unwrap().unwrap();
         assert_eq!(toast.title, "MessageLogger: history cleared");
         assert!(clear(Action::OpenLogs, &built_in).is_none());
+    }
+
+    #[test]
+    fn a_reload_says_what_it_found() {
+        let mut found = Reloaded {
+            plugins: Vec::new(),
+            new: vec!["Fresh".into()],
+            all: 1,
+            broken: 0,
+            needs_login: false,
+        };
+        let toast = reloaded(&found, 0);
+        assert_eq!(toast.level, Level::Success);
+        assert_eq!(toast.body.unwrap(), "1 plugin. New: Fresh.");
+        found.new.clear();
+        (found.all, found.broken, found.needs_login) = (3, 1, true);
+        let toast = reloaded(&found, 2);
+        assert_eq!(toast.level, Level::Warn);
+        let says =
+            "3 plugins. Not running: 2. Left out: 1. Restart Discord for names and your user id.";
+        assert_eq!(toast.body.unwrap(), says);
     }
 
     #[test]

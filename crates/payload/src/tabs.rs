@@ -225,6 +225,8 @@ pub struct Content {
 
 /// Phoenix's "Settings", a gear.
 const GEAR: u16 = 0x22a;
+/// Phoenix's "Refresh".
+const REFRESH: u16 = 0x213;
 
 /// More settings than these are shown in the page, which scrolls, and not in a window over it.
 const FIT: usize = 8;
@@ -490,7 +492,7 @@ impl Content {
         let send = Act::Send;
         // The icons are those that Phoenix has on its own buttons and pages about something alike.
         let buttons = [
-            ("restart", restart, 0x213, act),
+            ("restart", restart, REFRESH, act),
             ("manage-plugins", "Plugins", 0x22a, Act::Open(Tab::Plugins)),
             ("change-theme", "Themes", 0x1b5, Act::Open(Tab::Themes)),
             (
@@ -523,7 +525,9 @@ impl Content {
                 "Are you sure? Discord ends at once. A message that you are writing may be lost.",
             )
         } else {
-            Block::Text("New plugins in the folder are found when pawcord starts.")
+            Block::Text(
+                "New plugins in the folder are found with Reload Plugins, on the page Plugins.",
+            )
         };
         self.sections.push(vec![
             Block::Title("Quick Actions"),
@@ -626,10 +630,17 @@ impl Content {
         self.sections.push(section);
 
         let mut section = vec![Block::Title("Your Plugins")];
+        let act = Act::Send(Action::ReloadPlugins);
+        if let Some(reload) = self.button("reload-plugins", "Reload Plugins", false, act) {
+            section.push(Block::Buttons(vec![Button {
+                icon: Some(REFRESH),
+                ..reload
+            }]));
+        }
         let mine = &known.page.plugins;
         if mine.is_empty() && known.page.broken.is_empty() {
             section.push(Block::Text(
-                "There are none yet. Each is a folder in the plugins folder, and is found when pawcord starts.",
+                "There are none yet. Each is a folder in the plugins folder. A new one is found when you reload them.",
             ));
             self.sections.push(section);
             return;
@@ -1201,7 +1212,8 @@ mod tests {
             problem: "no id".into(),
         });
         let all = content(Tab::Plugins, View::START, &known);
-        assert_eq!(all.acts.len(), 3 + PLUGINS.len() + 1 + 2);
+        assert_eq!(all.acts.len(), 3 + PLUGINS.len() + 1 + 1 + 2);
+        assert!(all.acts.contains(&Act::Send(Action::ReloadPlugins)));
         assert!(all.acts.contains(&Act::Flip(Switch::Mine("p0"))));
         let shown = texts(&all);
         assert!(

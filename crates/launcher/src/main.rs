@@ -213,6 +213,7 @@ async fn run(options: Options) -> Result<()> {
         &config.user_plugins,
         config.general.allow_unsafe_plugins,
     ));
+    let ours = plugins.len();
     let plugins = user_plugins.join(plugins);
     let proxy = Proxy::bind(address, authority, plugins, Upstream::discord()?)
         .await
@@ -276,8 +277,13 @@ async fn run(options: Options) -> Result<()> {
     tokio::spawn(follow(config_file, switches.clone(), level));
     let (restart, restarts) = mpsc::channel(1);
     let folder = client.settings.state.clone();
+    let mine = Mine {
+        plugins: user_plugins,
+        switches: switches.clone(),
+        before: ours,
+    };
     let window = Window { switches, colours };
-    tokio::spawn(serve_page(folder, user_plugins, built_in, restart, window));
+    tokio::spawn(serve_page(folder, mine, built_in, restart, window));
     let watch = watch(started, client, restarts, options.pid.is_none());
     tokio::select! {
         result = watch => result?,
@@ -480,14 +486,58 @@ impl Window {
     }
 }
 
+/// The user's plugins and their place in the proxy.
+struct Mine {
+    plugins: Arc<UserPlugins>,
+    switches: Switches,
+    /// How many others the proxy has before them.
+    before: usize,
+}
+
+impl Mine {
+    /// Loads all of them again, also new ones, and says how that went.
+    async fn reload(&self) -> Toast {
+        let plugins = self.plugins.clone();
+        // Scripts that stop are waited for.
+        let found = tokio::task::spawn_blocking(move || plugins.reload_all()).await;
+        let mut found = match found
+            .map_err(|error| error.to_string())
+            .and_then(|found| found)
+        {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!("the plugins were not loaded again: {error}");
+                return Toast {
+                    body: Some("There is a mistake in config.toml.".to_owned()),
+                    ..Toast::new(Level::Error, "Plugins not reloaded")
+                };
+            }
+        };
+        let plugins = std::mem::take(&mut found.plugins);
+        self.switches.replace(self.before, plugins).await;
+        let failed = |status| matches!(status, Status::Failed(_) | Status::Blocked(_));
+        let failed = (self.plugins.list())
+            .filter(|(.., status)| failed(status.clone()))
+            .count();
+        tracing::info!(plugins = found.all, new = ?found.new, failed, "loaded your plugins again");
+        page::reloaded(&found, failed)
+    }
+}
+
 /// Tells the pawcord pages about the user's plugins, and does what their buttons ask for.
 async fn serve_page(
     folder: PathBuf,
-    plugins: Arc<UserPlugins>,
+    mine: Mine,
     built_in: Vec<Arc<dyn Plugin>>,
     restart: mpsc::Sender<Action>,
     window: Window,
 ) {
+    let plugins = &mine.plugins;
+    let send = |toast: Toast| {
+        if let Err(error) = toast.send(&folder) {
+            tracing::debug!(%error, "no toast about it");
+        }
+    };
     let mut last = None;
     let mut started = None;
     loop {
@@ -497,7 +547,7 @@ async fn serve_page(
         if let Some((report, _)) =
             started.take_if(|(_, since)| !plugins.starting() || since.elapsed() > PLUGINS_START)
         {
-            window.show(&report, &plugins, &folder);
+            window.show(&report, plugins, &folder);
         }
         for action in Action::take(&folder) {
             if matches!(
@@ -507,21 +557,20 @@ async fn serve_page(
                 // Full means that one is on its way.
                 let _ = restart.try_send(action);
             } else if let Some(cleared) = page::clear(action, &built_in) {
-                let toast = cleared.unwrap_or_else(|error| {
+                send(cleared.unwrap_or_else(|error| {
                     tracing::warn!(?action, "{error:#}");
                     Toast::new(
                         Level::Error,
                         "The history could not be cleared from the disk",
                     )
-                });
-                if let Err(error) = toast.send(&folder) {
-                    tracing::debug!(%error, "no toast about it");
-                }
+                }));
+            } else if action == Action::ReloadPlugins {
+                send(mine.reload().await);
             } else if let Err(error) = page::act(action, &folder) {
                 tracing::warn!(?action, "a button of the page did not work: {error:#}");
             }
         }
-        let now = page::state(&plugins);
+        let now = page::state(plugins);
         if last.as_ref() != Some(&now) {
             let written = serde_json::to_vec(&now)
                 .map_err(std::io::Error::from)

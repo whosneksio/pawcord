@@ -74,6 +74,8 @@ Run from the workspace root.
   moved one is refused. New data for scripts must go through it.
 - Timers live on the script's thread (`Worker::work`); the functions stay in `prelude.js`. A call that waits goes before
   the next timer.
+- The page's Reload Plugins is `UserPlugins::reload_all`: it retires every `UserPlugin`, reads the folder anew, and the
+  proxy swaps them with `Switches::replace`. Deferred events keep the list they started with (`Next`).
 - `names.rs` is one hidden plugin in front of the user's, there only if a manifest has the permission `names`.
 - `replay.rs` is for `pawcord dev` and `--record`. A recording is always redacted, also for unsafe plugins.
 - `keep_numbers` restores integers that JavaScript rounded, such as snowflakes.

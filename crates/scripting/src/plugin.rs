@@ -88,9 +88,12 @@ pub struct Places {
 }
 
 /// What all plugins have in common.
+#[derive(Clone, Default)]
 pub struct Shared {
     pub fetcher: SharedFetcher,
     pub names: SharedNames,
+    /// The id of the user, once a plugin that may know it has seen a READY.
+    pub user: Arc<Mutex<Option<String>>>,
     /// Whether none of them may run.
     pub held: Arc<AtomicBool>,
 }
@@ -101,9 +104,8 @@ pub struct UserPlugin {
     places: Places,
     shared: Shared,
     /// What the proxy knows. It asks only once.
-    registered: Manifest,
+    registered: Arc<Manifest>,
     context: OnceLock<(Arc<dyn EventInjector>, tokio::runtime::Handle)>,
-    user: Arc<Mutex<Option<String>>>,
     running: RwLock<Option<Arc<Running>>>,
     /// Held over a whole start or stop, never by a hook.
     state: Mutex<State>,
@@ -135,6 +137,8 @@ struct State {
     config: PluginConfig,
     /// As [`Shared::held`] was when this was looked at last.
     held: bool,
+    /// Whether another one has taken its place. It never runs again.
+    retired: bool,
     /// The switch for all unsafe plugins.
     allow_unsafe_plugins: bool,
     /// As the manifest that was read last says.
@@ -153,7 +157,7 @@ struct State {
 impl State {
     /// Whether it should run.
     fn is_on(&self) -> bool {
-        self.config.enabled == Some(true) && !self.held
+        self.config.enabled == Some(true) && !self.held && !self.retired
     }
 }
 
@@ -233,13 +237,13 @@ impl UserPlugin {
             folder,
             places,
             shared,
-            registered: manifest,
+            registered: Arc::new(manifest),
             context: OnceLock::new(),
-            user: Arc::default(),
             running: RwLock::new(None),
             state: Mutex::new(State {
                 config,
                 held: false,
+                retired: false,
                 allow_unsafe_plugins,
                 is_unsafe,
                 entry: manifest_entry,
@@ -256,7 +260,7 @@ impl UserPlugin {
         self.id
     }
 
-    pub fn manifest(&self) -> &Manifest {
+    pub fn manifest(&self) -> &Arc<Manifest> {
         &self.registered
     }
 
@@ -336,6 +340,12 @@ impl UserPlugin {
         let mut state = self.state();
         self.replace(None);
         state.status = Status::Off;
+    }
+
+    /// Stops it for good.
+    pub fn retire(&self) {
+        self.state().retired = true;
+        self.stop();
     }
 
     /// Loads the files again, whether they changed or not.
@@ -465,7 +475,7 @@ impl UserPlugin {
         {
             tracing::warn!(
                 plugin = self.id,
-                "the manifest asks for other requests or events: restart pawcord for the new ones"
+                "the manifest asks for other requests or events: choose Reload Plugins in pawcord's settings for the new ones"
             );
         }
         let fetcher = if manifest.allowed_hosts.is_empty() {
@@ -477,7 +487,7 @@ impl UserPlugin {
             id: self.id,
             home: self.places.home.clone(),
             injector: injector.clone(),
-            user: self.user.clone(),
+            user: self.shared.user.clone(),
             names: self.shared.names.clone(),
             fetcher,
             tokio: tokio.clone(),
@@ -848,6 +858,7 @@ impl Plugin for UserPlugin {
         if event.name == READY {
             let id = event.data["user"]["id"].as_str().map(str::to_owned);
             *self
+                .shared
                 .user
                 .lock()
                 .unwrap_or_else(|broken| broken.into_inner()) = id;

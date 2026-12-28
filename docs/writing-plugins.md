@@ -51,12 +51,14 @@ User plugins are sandboxed JavaScript modules running on **QuickJS** (`rquickjs`
 
 Script, setting, and most manifest edits reload within ~1 s (`onStop` runs first, then the script reloads from scratch).
 
-Restart `pawcord.exe` after:
+Choose **Reload Plugins** on the page Plugins of pawcord's settings after:
 
 - adding a new plugin folder,
-- fixing a manifest that failed to parse at startup,
+- fixing a manifest that failed to parse, or removing a plugin folder,
 - expanding `[interests]`, or
-- adding the `current_user` or `names` permission.
+- adding the `current_user` or `names` permission. If no plugin had it before, restart Discord too: ids and names come with the login.
+
+It stops all user plugins and starts them again. pawcord and Discord keep running.
 
 ## Manifest (`manifest.toml`)
 

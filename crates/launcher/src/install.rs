@@ -102,7 +102,7 @@ pub fn main(words: impl Iterator<Item = OsString>) -> Result<()> {
     }
     let folder = found.install(&data)?;
     println!("Written to {}.", folder.display());
-    println!("If it is new, start pawcord again and turn it on, on the page Plugins.");
+    println!("If it is new, choose Reload Plugins on the page Plugins, and turn it on there.");
     Ok(())
 }
 

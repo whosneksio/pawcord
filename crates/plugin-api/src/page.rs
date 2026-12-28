@@ -84,10 +84,12 @@ pub enum Action {
     OpenQuickCss,
     /// Has the plugin MessageLogger forget everything, see [`crate::Plugin::clear`].
     ClearMessages,
+    /// Looks at the folder with the user's plugins anew, and starts them all again.
+    ReloadPlugins,
 }
 
 impl Action {
-    pub const ALL: [(Self, &'static str); 10] = [
+    pub const ALL: [(Self, &'static str); 11] = [
         (Self::Restart, "restart"),
         (Self::OpenConfig, "open-config"),
         (Self::OpenPlugins, "open-plugins"),
@@ -98,6 +100,7 @@ impl Action {
         (Self::SafeMode, "safe-mode"),
         (Self::OpenQuickCss, "open-quick-css"),
         (Self::ClearMessages, "clear-messages"),
+        (Self::ReloadPlugins, "reload-plugins"),
     ];
 
     fn word(self) -> &'static str {

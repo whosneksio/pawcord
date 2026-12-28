@@ -19,7 +19,7 @@ use pawcord_builtin::{MessageLogger, NoTrack};
 use pawcord_cert::{CertAuthority, crypto_provider};
 use pawcord_plugin_api::Value;
 use pawcord_plugin_api::toast::{Level, Toast};
-use pawcord_proxy::{Proxy, Upstream};
+use pawcord_proxy::{Proxy, Switches, Upstream};
 use pawcord_scripting::UserPlugins;
 use pawcord_scripting::fetch::Fetcher;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -45,8 +45,9 @@ struct World {
     trust_us: ClientConfig,
     seen: Seen,
     sockets: mpsc::UnboundedReceiver<DiscordSocket>,
+    switches: Switches,
     // Last, so that the plugins stop before their folder goes.
-    _handle: UserPlugins,
+    handle: UserPlugins,
     folder: Folder,
 }
 
@@ -174,13 +175,15 @@ impl World {
         let address = "127.0.0.1:0".parse().unwrap();
         let proxy = Proxy::bind(address, ours, plugins, upstream).await.unwrap();
         let address = proxy.local_addr().unwrap();
+        let switches = proxy.switches();
         tokio::spawn(proxy.run());
         Self {
             proxy: address,
             trust_us,
             seen,
             sockets,
-            _handle: handle,
+            switches,
+            handle,
             folder,
         }
     }
@@ -266,6 +269,59 @@ where
 {
     let message = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
     serde_json::from_slice(&message.unwrap().unwrap().unwrap().into_data()).unwrap()
+}
+
+#[tokio::test]
+async fn a_reload_finds_new_and_changed_plugins() {
+    let folder = Folder::new();
+    let config = "[user-plugins.old]\nenabled = true\n[user-plugins.new]\nenabled = true\n[user-plugins.gone]\nenabled = true";
+    let none = "export const onDispatch = () => {};";
+    let events = "[interests]\nevents = ['A']";
+    folder.plugin("old", events, none);
+    folder.plugin("gone", events, "export const onDispatch = () => drop();");
+    let mut world = World::new(folder, config).await;
+    let (mut phoenix, mut discord) = world.gateway().await;
+    let event = |name: &str| json!({ "op": 0, "s": 1, "t": name, "d": { "by": [] } });
+    send(&mut discord, event("B")).await;
+    assert_eq!(receive(&mut phoenix).await["d"]["by"], json!([]));
+
+    // Another interest, a plugin that was not there, one that is gone, and one that can't be read.
+    let adds = |name: &str| {
+        format!(
+            "export const onDispatch = (e) => modify({{ data: {{ by: [...e.data.by, '{name}'] }} }});"
+        )
+    };
+    let events = "[interests]\nevents = ['B']";
+    world.folder.plugin("old", events, &adds("old"));
+    world.folder.plugin("new", events, &adds("new"));
+    std::fs::remove_dir_all(world.folder.0.join("plugins").join("gone")).unwrap();
+    std::fs::create_dir_all(world.folder.0.join("plugins").join("bad")).unwrap();
+    let mut found = world.handle.reload_all().unwrap();
+    assert_eq!((found.all, found.broken), (2, 1));
+    assert_eq!(found.new.len(), 1);
+    let plugins = std::mem::take(&mut found.plugins);
+    world.switches.replace(2, plugins).await;
+    let ids: Vec<_> = world.handle.list().map(|(id, ..)| id).collect();
+    assert_eq!(ids, ["new", "old"]);
+    // In the connection that is open.
+    send(&mut discord, event("B")).await;
+    assert_eq!(
+        receive(&mut phoenix).await["d"]["by"],
+        json!(["new", "old"])
+    );
+    send(&mut discord, event("A")).await;
+    assert_eq!(receive(&mut phoenix).await["t"], "A");
+    // The built-in ones are still there.
+    assert!(world.switches.is_on("NoTrack") && !world.switches.is_on("gone"));
+
+    // Nothing is stopped for settings that can't be read.
+    world.folder.configure("[user-plugins");
+    assert!(world.handle.reload_all().is_err());
+    send(&mut discord, event("B")).await;
+    assert_eq!(
+        receive(&mut phoenix).await["d"]["by"],
+        json!(["new", "old"])
+    );
 }
 
 #[tokio::test]

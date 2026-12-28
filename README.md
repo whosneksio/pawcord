@@ -137,7 +137,7 @@ Phoenix's binaries on disk and the Windows certificate store are never modified.
 | Capability | Support | Details |
 |---|---|---|
 | Sandboxed JS runtime | ✅ | Per-plugin `rquickjs` thread (32 MB heap, 256 KB stack; `rust-alloc` disabled) |
-| Script / setting hot reload | ✅ | Reloads within ~1 s |
+| Script / setting hot reload | ✅ | Reloads within ~1 s. **Reload Plugins** also finds new folders and changed manifests, without a restart |
 | Adding a new plugin folder | 🚧 | Requires restarting `pawcord.exe` |
 | Secret redaction | ✅ | Blocks auth/billing/MFA/OAuth paths, allowlists headers, redacts secret JSON keys as `[redacted:N]`, restores rounded ints (`keep_numbers`) |
 | Unsafe plugins | ✅ | Requires manifest `unsafe = true`, `[general] allow_unsafe_plugins`, and `[user-plugins.<id>] allow_unsafe` (no UI toggle) |

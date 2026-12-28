@@ -47,6 +47,11 @@ impl Switches {
         self.0.switch(plugin, on)
     }
 
+    /// Puts these behind the first `keep` plugins, in the place of all others, and starts them. Open connections stay.
+    pub async fn replace(&self, keep: usize, plugins: Vec<Arc<dyn Plugin>>) {
+        self.0.replace(keep, plugins).await;
+    }
+
     /// Whether it is on and has not crashed.
     pub fn is_on(&self, plugin: &str) -> bool {
         self.0.is_on(plugin)
