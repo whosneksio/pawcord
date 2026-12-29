@@ -20,10 +20,12 @@ use rquickjs::{
 };
 use tokio::sync::oneshot;
 
+use crate::commands::Claims;
 use crate::fetch::{Answer, Asked, Fetcher};
 use crate::manifest::{Manifest, Permission};
 use crate::names::{self, SharedNames};
 use crate::settings::Declared;
+use crate::states::{self, SharedStates};
 use crate::storage::Storage;
 use crate::{LOG_TARGET, log_text, secrets};
 
@@ -75,6 +77,8 @@ pub struct Host {
     pub injector: Arc<dyn EventInjector>,
     pub user: Arc<Mutex<Option<String>>>,
     pub names: SharedNames,
+    pub states: SharedStates,
+    pub commands: Claims,
     pub fetcher: Option<Fetcher>,
     pub tokio: tokio::runtime::Handle,
 }
@@ -189,6 +193,7 @@ pub struct Engine {
     id: &'static str,
     jobs: mpsc::Sender<Job>,
     health: Arc<Health>,
+    commands: Claims,
 }
 
 impl Engine {
@@ -208,6 +213,7 @@ impl Engine {
             id,
             jobs: jobs.clone(),
             health: health.clone(),
+            commands: host.commands.clone(),
         };
         let manifest = manifest.clone();
         std::thread::Builder::new()
@@ -237,6 +243,12 @@ impl Engine {
 
     pub fn is_off(&self) -> bool {
         self.health.is_off()
+    }
+
+    /// Whether the message is a command of the script. One that is off after too many mistakes keeps its commands,
+    /// so that they are not sent as text.
+    pub fn has_command(&self, message: &Value) -> bool {
+        self.commands.has(message)
     }
 
     pub fn mistakes(&self) -> u32 {
@@ -319,6 +331,7 @@ impl Engine {
             let _ = stopped.recv_timeout(SLICE * 2 + GRACE);
         }
         self.health.off.store(true, Ordering::Relaxed);
+        self.commands.release();
     }
 }
 
@@ -326,6 +339,7 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // Ends the thread. Without a listener, `onStop` is not worth running.
         self.health.off.store(true, Ordering::Relaxed);
+        self.commands.release();
         let _ = self.jobs.send(Job::Stop(mpsc::sync_channel(1).0));
     }
 }
@@ -876,6 +890,41 @@ fn host_table<'js>(
         Ok(names::lock(&from.names).find(&kind, &id))
     };
     table.set("name", Function::new(ctx.clone(), name)?)?;
+
+    let may = [Permission::Voice, Permission::Presence].map(|what| manifest.may(what));
+    let from = host.clone();
+    let known = move |ctx: Ctx<'js>, kind: String, id: String| {
+        let [voice, presence] = may;
+        let states = states::lock(&from.states);
+        match kind.as_str() {
+            "voiceState" if voice => Ok(states.voice_state(&id)),
+            "voiceChannelUsers" if voice => Ok(Some(states.voice_channel_users(&id))),
+            "presence" if presence => Ok(states.presence(&id)),
+            "presence" => refuse(&ctx, "state.presence needs the permission presence"),
+            _ => refuse(&ctx, &format!("state.{kind} needs the permission voice")),
+        }
+    };
+    table.set("known", Function::new(ctx.clone(), known)?)?;
+
+    let (from, state, may) = (host.clone(), health.clone(), manifest.sees_messages());
+    let claim = move |ctx: Ctx<'js>, name: String, description: String, is_help: bool| {
+        if state.is_off() {
+            return refuse(&ctx, "the plugin is off");
+        }
+        if !may {
+            return refuse(
+                &ctx,
+                "pawcord.commands needs this below [interests] in the manifest: \
+                 requests = [{ method = \"POST\", path = \"/channels/*/messages\", body = true }]",
+            );
+        }
+        let claimed = from.commands.claim(&name, &description, is_help);
+        claimed.or_else(|error| refuse(&ctx, &error))
+    };
+    table.set("claimCommand", Function::new(ctx.clone(), claim)?)?;
+    let from = host.clone();
+    let commands = move || from.commands.list();
+    table.set("commands", Function::new(ctx.clone(), commands)?)?;
 
     let (from, state, count) = (host.clone(), health.clone(), fetching.clone());
     let allowed = manifest.allowed_hosts.clone();

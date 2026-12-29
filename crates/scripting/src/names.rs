@@ -27,11 +27,11 @@ pub struct Names {
     order: VecDeque<String>,
 }
 
-fn id<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+pub fn id<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
 
-fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+pub fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value
         .get(key)
         .and_then(Value::as_array)

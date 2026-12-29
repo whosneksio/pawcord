@@ -1,8 +1,10 @@
-//! What a click on the settings of a user plugin changes. Plain data, as [`crate::tabs`].
+//! What a click on the settings of a plugin changes. Plain data, as [`crate::tabs`].
 
 use pawcord_plugin_api::Value;
 use pawcord_plugin_api::page::SettingInfo;
 use pawcord_plugin_api::setting::{Kind, Setting};
+
+use crate::tabs::Subject;
 
 /// The values of one plugin in `config.toml`.
 pub type Values = serde_json::Map<String, Value>;
@@ -10,7 +12,7 @@ pub type Values = serde_json::Map<String, Value>;
 /// A place where a value of the user's goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place {
-    pub plugin: &'static str,
+    pub plugin: Subject,
     pub key: &'static str,
 }
 
@@ -37,6 +39,95 @@ pub fn shown(info: &SettingInfo, values: Option<&Values>) -> (Value, Option<Stri
             Ok(value) => (value, None),
             Err(problem) => (info.value.clone(), Some(problem)),
         },
+    }
+}
+
+/// Whether the user types the value into a text field, where there are any.
+pub fn is_typed(setting: &Setting) -> bool {
+    match setting.kind {
+        Kind::Number => true,
+        Kind::String => !setting.multiline,
+        _ => false,
+    }
+}
+
+/// What the text field holds for the value in `config.toml`, also for a wrong one. A number is left out if it is the
+/// default.
+pub fn text_of(info: &SettingInfo, values: Option<&Values>) -> String {
+    let default = &info.setting.default;
+    let value = values.and_then(|values| values.get(&info.key));
+    match value.unwrap_or(default) {
+        Value::String(text) => text.clone(),
+        value if info.setting.kind == Kind::Number && value == default => String::new(),
+        value => value.to_string(),
+    }
+}
+
+/// The value for the text in a text field, or what is wrong with it.
+pub fn typed(setting: &Setting, text: &str) -> Result<Value, String> {
+    if setting.kind != Kind::Number {
+        return setting.check(&text.into());
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(setting.default.clone());
+    }
+    let value: Value = match (text.parse::<i64>(), text.parse::<f64>()) {
+        (Ok(whole), _) => whole.into(),
+        (_, Ok(number)) if number.is_finite() => number.into(),
+        _ => return Err("has to be a number".to_owned()),
+    };
+    let steps_are_whole = setting.step.is_some_and(|step| step.fract() == 0.0);
+    if steps_are_whole && !value.is_i64() {
+        return Err("has to be a whole number".to_owned());
+    }
+    setting.check(&value)
+}
+
+/// Whether the window of [`crate::editor::value`] can change it.
+pub fn is_edited(setting: &Setting) -> bool {
+    matches!(setting.kind, Kind::String | Kind::List | Kind::Color)
+}
+
+/// As [`text_of`], for that window: a list has a line for each item.
+pub fn lines_of(info: &SettingInfo, values: Option<&Values>) -> String {
+    let value = values.and_then(|values| values.get(&info.key));
+    let text = match value.unwrap_or(&info.setting.default) {
+        Value::Array(items) => {
+            let line = |item: &Value| {
+                item.as_str()
+                    .map_or_else(|| item.to_string(), str::to_owned)
+            };
+            items.iter().map(line).collect::<Vec<_>>().join("\n")
+        }
+        _ => text_of(info, values),
+    };
+    text.replace("\r\n", "\n")
+}
+
+/// The value for the text in that window, or what is wrong with it.
+pub fn edited(setting: &Setting, text: &str) -> Result<Value, String> {
+    let filled = |line: &&str| !line.trim().is_empty();
+    let value: Value = match setting.kind {
+        Kind::List => text.lines().filter(filled).collect(),
+        Kind::Color => whole_colour(text.trim()).into(),
+        Kind::String if !setting.multiline && text.contains('\n') => {
+            let lines: Vec<_> = text.lines().filter(filled).collect();
+            lines.join(" ").into()
+        }
+        _ => text.replace("\r\n", "\n").into(),
+    };
+    setting.check(&value)
+}
+
+/// `#rgb` as `#rrggbb`. All else stays as it is.
+fn whole_colour(text: &str) -> String {
+    match text.strip_prefix('#') {
+        Some(digits) if digits.len() == 3 && digits.is_ascii() => {
+            let twice = digits.chars().flat_map(|digit| [digit; 2]);
+            std::iter::once('#').chain(twice).collect()
+        }
+        _ => text.to_owned(),
     }
 }
 
@@ -125,6 +216,72 @@ mod tests {
         // One that nobody can meet is no reason to panic.
         let none = setting(json!({"type":"number","label":"n","default":0,"min":9,"max":1}));
         assert_eq!(turned(&none, &json!(0), Turn::Up), None);
+    }
+
+    #[test]
+    fn a_typed_number_is_checked() {
+        let size = setting(json!({"type":"number","label":"n","default":0,"min":0,"step":1}));
+        assert_eq!(typed(&size, " 12 "), Ok(json!(12)));
+        assert_eq!(typed(&size, ""), Ok(json!(0)));
+        for wrong in ["-1", "1.5", "x", "inf", "1e30"] {
+            assert!(typed(&size, wrong).is_err(), "{wrong}");
+        }
+        let any = setting(json!({"type":"number","label":"n","default":5}));
+        assert_eq!(typed(&any, "1.5"), Ok(json!(1.5)));
+        let text = setting(json!({"type":"string","label":"t","default":"a"}));
+        assert_eq!(typed(&text, " b "), Ok(json!(" b ")));
+
+        let info = SettingInfo {
+            key: "n".into(),
+            value: json!(5),
+            setting: any,
+        };
+        let shows = |value: Value| text_of(&info, json!({ "n": value }).as_object());
+        assert_eq!(text_of(&info, None), "");
+        assert_eq!(shows(json!(5)), "");
+        assert_eq!(shows(json!(7)), "7");
+        // To be seen and put right.
+        assert_eq!(shows(json!("seven")), "seven");
+    }
+
+    #[test]
+    fn a_text_from_the_window_becomes_a_value() {
+        let colour = setting(json!({"type":"color","label":"c","default":"#000000"}));
+        assert_eq!(edited(&colour, " #1b1420\n"), Ok(json!("#1b1420")));
+        assert_eq!(edited(&colour, "#aBc"), Ok(json!("#aaBBcc")));
+        for wrong in [
+            "", "red", "abc", "#ab", "#abcd", "#ggg", "#\u{e9}a", "#1b14200",
+        ] {
+            assert!(edited(&colour, wrong).is_err(), "{wrong}");
+        }
+
+        let list = setting(json!({"type":"list","label":"l","default":[]}));
+        let items = edited(&list, "\n1\r\n  \n two words\n\n");
+        assert_eq!(items, Ok(json!(["1", " two words"])));
+        assert_eq!(edited(&list, "\n \n"), Ok(json!([])));
+
+        let line = setting(json!({"type":"string","label":"s","default":""}));
+        assert_eq!(edited(&line, " as typed "), Ok(json!(" as typed ")));
+        assert_eq!(edited(&line, "a\r\n\nb\n"), Ok(json!("a b")));
+        let lines = setting(json!({"type":"string","label":"s","default":"","multiline":true}));
+        assert_eq!(edited(&lines, "a\r\n\nb\n"), Ok(json!("a\n\nb\n")));
+    }
+
+    #[test]
+    fn the_window_shows_what_the_file_has() {
+        let info = |setting: Value| SettingInfo {
+            key: "k".into(),
+            value: json!(null),
+            setting: serde_json::from_value(setting).unwrap(),
+        };
+        let list = info(json!({"type":"list","label":"l","default":["a","b"]}));
+        let of = |info, value: Value| lines_of(info, json!({ "k": value }).as_object());
+        assert_eq!(lines_of(&list, None), "a\nb");
+        assert_eq!(of(&list, json!(["x", 12])), "x\n12");
+        // To be seen and put right.
+        assert_eq!(of(&list, json!("x")), "x");
+        let text = info(json!({"type":"string","label":"s","default":"","multiline":true}));
+        assert_eq!(of(&text, json!("a\r\nb")), "a\nb");
     }
 
     #[test]

@@ -10,10 +10,15 @@ use pawcord_plugin_api::catalog::{PLUGINS, PluginInfo};
 use pawcord_plugin_api::page::{
     ALLOW_UNSAFE_PLUGINS, GENERAL, PageState, STATE_FILE, SettingInfo, USER_PLUGINS, replace,
 };
+use pawcord_plugin_api::setting::Setting;
 use pawcord_plugin_api::theme::{CONFIG_FILE, Preset, Theme};
-use toml_edit::{DocumentMut, Item, Table, TableLike, value};
+use toml_edit::{Array, DocumentMut, Item, RawString, Table, TableLike};
 
-use crate::knobs::{Place, Turn, Values, shown, turned};
+use crate::knobs::{Place, Turn, Values, lines_of, shown, turned, typed};
+use crate::tabs::Subject;
+
+/// The table with the built-in plugins in `config.toml`.
+const BUILT_IN: &str = "plugins";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SwitchError {
@@ -54,6 +59,8 @@ pub struct States {
     pub mine: BTreeSet<String>,
     /// What is written below each of them.
     pub values: BTreeMap<String, Values>,
+    /// As `values`, for the plugins in [`PLUGINS`].
+    pub built_in: BTreeMap<String, Values>,
     pub preset: Option<usize>,
     pub theme: Theme,
     pub debug: bool,
@@ -62,7 +69,22 @@ pub struct States {
     pub broken: Option<String>,
 }
 
+/// The table in `config.toml` with the plugin's own, and its name there.
+fn whereabouts(plugin: Subject) -> (&'static str, &'static str) {
+    match plugin {
+        Subject::BuiltIn(place) => (BUILT_IN, PLUGINS[place].name),
+        Subject::Mine(id) => (USER_PLUGINS, id),
+    }
+}
+
 impl States {
+    pub fn values_of(&self, plugin: Subject) -> Option<&Values> {
+        match plugin {
+            Subject::BuiltIn(place) => self.built_in.get(PLUGINS[place].name),
+            Subject::Mine(id) => self.values.get(id),
+        }
+    }
+
     pub fn is_on(&self, switch: Switch) -> bool {
         match switch {
             Switch::Plugin(place) => self.plugins[place],
@@ -79,12 +101,21 @@ impl States {
         let file: DocumentMut = text.parse()?;
         let theme = Theme::from_config(text)?;
         let mut plain: toml::Table = toml::from_str(text)?;
-        let values = match plain.remove(USER_PLUGINS) {
-            Some(toml::Value::Table(plugins)) => plugins,
-            _ => toml::Table::new(),
+        let mut values = |table| {
+            let plugins = match plain.remove(table) {
+                Some(toml::Value::Table(plugins)) => plugins,
+                _ => toml::Table::new(),
+            };
+            plugins
+                .into_iter()
+                .filter_map(|(id, plugin)| {
+                    let values = serde_json::to_value(plugin).ok()?;
+                    Some((id, values.as_object()?.clone()))
+                })
+                .collect()
         };
         let entry = |table: &str, key: &str| file.get(table)?.get(key);
-        let enabled = |name| entry("plugins", name)?.get("enabled")?.as_bool();
+        let enabled = |name| entry(BUILT_IN, name)?.get("enabled")?.as_bool();
         let mine = file.get(USER_PLUGINS).and_then(Item::as_table_like);
         let is_on = |plugin: &Item| plugin.get("enabled").and_then(Item::as_bool) == Some(true);
         Ok(Self {
@@ -95,13 +126,8 @@ impl States {
                 .filter(|(_, plugin)| is_on(plugin))
                 .map(|(id, _)| id.to_owned())
                 .collect(),
-            values: values
-                .into_iter()
-                .filter_map(|(id, plugin)| {
-                    let values = serde_json::to_value(plugin).ok()?;
-                    Some((id, values.as_object()?.clone()))
-                })
-                .collect(),
+            values: values(USER_PLUGINS),
+            built_in: values(BUILT_IN),
             preset: Preset::ALL
                 .iter()
                 .position(|(preset, ..)| Some(*preset) == theme.preset),
@@ -138,34 +164,49 @@ fn table<'a>(
         .ok_or_else(|| SwitchError::NoTable(name.to_owned()))
 }
 
+/// Sets a value, and keeps the comments above and behind it.
+fn put(table: &mut dyn TableLike, key: &str, new: impl Into<toml_edit::Value>) {
+    let mut new = new.into();
+    match table.get_mut(key) {
+        Some(item) => {
+            if let Some(old) = item.as_value() {
+                *new.decor_mut() = old.decor().clone();
+            }
+            *item = Item::Value(new);
+        }
+        None => drop(table.insert(key, Item::Value(new))),
+    }
+}
+
 /// The settings with one switch changed, and all else, comments too, as it was.
 fn with(text: &str, switch: Switch, on: bool) -> Result<String, SwitchError> {
     let mut file: DocumentMut = text.parse()?;
     match switch {
         Switch::Plugin(place) => {
-            let plugins = table(file.as_table_mut(), "plugins", true)?;
-            table(plugins, PLUGINS[place].name, false)?.insert("enabled", value(on));
+            let plugins = table(file.as_table_mut(), BUILT_IN, true)?;
+            put(table(plugins, PLUGINS[place].name, false)?, "enabled", on);
         }
         Switch::Mine(id) => {
             let plugins = table(file.as_table_mut(), USER_PLUGINS, true)?;
-            table(plugins, id, false)?.insert("enabled", value(on));
+            put(table(plugins, id, false)?, "enabled", on);
         }
         Switch::Preset(place) if on => {
             let theme = table(file.as_table_mut(), "theme", false)?;
-            theme.insert("preset", value(Preset::ALL[place].1));
+            put(theme, "preset", Preset::ALL[place].1);
         }
         // Off is also what a click on the default does when that is on.
         Switch::Preset(_) | Switch::NoPreset => {
             table(file.as_table_mut(), "theme", false)?.remove("preset");
         }
         Switch::QuickCss => {
-            table(file.as_table_mut(), "theme", false)?.insert("quick_css", value(on));
+            put(table(file.as_table_mut(), "theme", false)?, "quick_css", on);
         }
         Switch::Debug => {
-            table(file.as_table_mut(), GENERAL, false)?.insert("debug", value(on));
+            put(table(file.as_table_mut(), GENERAL, false)?, "debug", on);
         }
         Switch::UnsafePlugins => {
-            table(file.as_table_mut(), GENERAL, false)?.insert(ALLOW_UNSAFE_PLUGINS, value(on));
+            let general = table(file.as_table_mut(), GENERAL, false)?;
+            put(general, ALLOW_UNSAFE_PLUGINS, on);
         }
     }
     Ok(file.to_string())
@@ -178,9 +219,10 @@ fn with_value(
     new: &Value,
 ) -> Result<String, SwitchError> {
     let mut file: DocumentMut = text.parse()?;
-    let plugins = table(file.as_table_mut(), USER_PLUGINS, true)?;
-    let plugin = table(plugins, plugin, false)?;
-    let mut new: toml_edit::Value = match new {
+    let (parent, name) = whereabouts(plugin);
+    let plugins = table(file.as_table_mut(), parent, true)?;
+    let plugin = table(plugins, name, false)?;
+    let new: toml_edit::Value = match new {
         Value::Bool(on) => (*on).into(),
         Value::String(text) => text.as_str().into(),
         Value::Number(number) => match (number.as_i64(), number.as_f64()) {
@@ -189,29 +231,117 @@ fn with_value(
             (None, None) => return Err(SwitchError::NoSetting),
         },
         Value::Array(items) => {
-            let items = items.iter().filter_map(Value::as_str);
-            toml_edit::Array::from_iter(items).into()
+            let items: Vec<_> = items.iter().filter_map(Value::as_str).collect();
+            // With the comments between the items.
+            let old = plugin.get(key).and_then(Item::as_array);
+            let mut array = old.cloned().unwrap_or_default();
+            refill(&mut array, &items);
+            array.into()
         }
         _ => return Err(SwitchError::NoSetting),
     };
-    // With the comment behind it.
-    if let Some(old) = plugin.get(key).and_then(Item::as_value) {
-        *new.decor_mut() = old.decor().clone();
-    }
-    plugin.insert(key, Item::Value(new));
+    put(plugin, key, new);
     Ok(file.to_string())
+}
+
+/// Gives a list other items. Those that stay keep their place and how they are written, and all comments stay.
+fn refill(array: &mut Array, new: &[&str]) {
+    let same = |(old, new): &(&toml_edit::Value, &&str)| match old {
+        toml_edit::Value::String(old) => old.value() == **new,
+        // An id without quotes.
+        toml_edit::Value::Integer(old) => old.value().to_string() == **new,
+        _ => false,
+    };
+    let start = array.iter().zip(new).take_while(same).count();
+    let room = array.len().min(new.len()) - start;
+    let backwards = (0..array.len()).rev().filter_map(|place| array.get(place));
+    let ends = backwards.zip(new.iter().rev());
+    let end = ends.take(room).take_while(same).count();
+    let old_end = array.len() - end;
+    let between = &new[start..new.len() - end];
+
+    let replaced = between.len().min(old_end - start);
+    for (place, text) in between[..replaced].iter().enumerate() {
+        array.replace(start + place, *text);
+    }
+    let place = start + replaced;
+    for _ in place..old_end {
+        take_out(array, place);
+    }
+    for (more, text) in between[replaced..].iter().enumerate() {
+        put_in(array, place + more, text);
+    }
+}
+
+fn written(part: Option<&RawString>) -> String {
+    part.and_then(RawString::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Removes an item. Comments around it go to what comes after it.
+fn take_out(array: &mut Array, place: usize) {
+    let old = array.remove(place);
+    let decor = old.decor();
+    let around = written(decor.prefix()) + &written(decor.suffix());
+    let is_last = place == array.len();
+    if !around.contains('#') {
+        // The end of the line before the bracket.
+        if is_last && !array.trailing_comma() {
+            let trailing = written(decor.suffix()) + &written(Some(array.trailing()));
+            array.set_trailing(trailing);
+        }
+        return;
+    }
+    if let Some(next) = array.get_mut(place) {
+        let prefix = around + &written(next.decor().prefix());
+        next.decor_mut().set_prefix(prefix);
+    } else {
+        let trailing = around + &written(Some(array.trailing()));
+        array.set_trailing(trailing);
+    }
+}
+
+/// Inserts an item, on a line of its own if the others have that too.
+fn put_in(array: &mut Array, place: usize, text: &str) {
+    let first = array.get(0).map(|first| written(first.decor().prefix()));
+    let indent = first.as_deref().and_then(|first| first.rsplit_once('\n'));
+    let prefix = match indent {
+        Some((_, indent)) => format!("\n{indent}"),
+        None if place == 0 => String::new(),
+        None => " ".to_owned(),
+    };
+    let mut suffix = String::new();
+    if place == array.len() {
+        // The end of the line before the bracket, unless there is a comment in it.
+        if let Some(last) = place.checked_sub(1).and_then(|last| array.get_mut(last)) {
+            let after = written(last.decor().suffix());
+            if !after.contains('#') {
+                last.decor_mut().set_suffix("");
+                suffix = after;
+            }
+        }
+    } else if place == 0
+        && let Some(next) = array.get_mut(0)
+        && written(next.decor().prefix()).is_empty()
+    {
+        next.decor_mut().set_prefix(" ");
+    }
+    let new = toml_edit::Value::from(text).decorated(prefix, suffix);
+    array.insert_formatted(place, new);
 }
 
 /// The settings without these values of a plugin.
 fn without<'a>(
     text: &str,
-    plugin: &str,
+    plugin: Subject,
     keys: impl Iterator<Item = &'a str>,
 ) -> Result<String, SwitchError> {
     let mut file: DocumentMut = text.parse()?;
+    let (parent, name) = whereabouts(plugin);
     let plugin = file
-        .get_mut(USER_PLUGINS)
-        .and_then(|plugins| plugins.get_mut(plugin))
+        .get_mut(parent)
+        .and_then(|plugins| plugins.get_mut(name))
         .and_then(Item::as_table_like_mut);
     if let Some(plugin) = plugin {
         for key in keys {
@@ -219,6 +349,15 @@ fn without<'a>(
         }
     }
     Ok(file.to_string())
+}
+
+/// What [`crate::editor::value`] starts with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Editable {
+    pub setting: Setting,
+    pub text: String,
+    /// What is wrong with the value in the file.
+    pub problem: Option<String>,
 }
 
 /// All that the pages show and that can change.
@@ -232,7 +371,7 @@ pub struct Known {
 }
 
 /// How long the page may show what it read before. It is drawn often.
-const FRESH: Duration = Duration::from_millis(500);
+pub const FRESH: Duration = Duration::from_millis(500);
 
 pub struct Switches {
     file: PathBuf,
@@ -302,7 +441,11 @@ pub fn turn_on_quick_css(file: &Path) -> Result<(), SwitchError> {
 }
 
 impl Switches {
-    fn info(&mut self, plugin: &str) -> Result<Vec<SettingInfo>, SwitchError> {
+    fn info(&mut self, plugin: Subject) -> Result<Vec<SettingInfo>, SwitchError> {
+        let plugin = match plugin {
+            Subject::BuiltIn(place) => return Ok((PLUGINS[place].settings)()),
+            Subject::Mine(id) => id,
+        };
         let mut plugins = self.known().page.plugins.into_iter();
         let found = plugins.find(|known| known.id == plugin);
         self.read = None;
@@ -311,7 +454,7 @@ impl Switches {
             .ok_or(SwitchError::NoSetting)
     }
 
-    /// Turns one setting of a user plugin. Starts from the file, so that no click is lost.
+    /// Turns one setting of a plugin. Starts from the file, so that no click is lost.
     pub fn turn(&mut self, place: Place, turn: Turn) -> Result<(), SwitchError> {
         self.set(place, |info, values| {
             turned(&info.setting, &shown(info, values).0, turn)
@@ -326,6 +469,27 @@ impl Switches {
         })
     }
 
+    /// What `config.toml` has for this setting, or the default, as a text to edit.
+    pub fn editable(&mut self, place: Place) -> Result<Editable, SwitchError> {
+        let settings = self.info(place.plugin)?;
+        let info = settings.into_iter().find(|info| info.key == place.key);
+        let info = info.ok_or(SwitchError::NoSetting)?;
+        let states = States::of(&std::fs::read_to_string(&self.file)?)?;
+        let values = states.values_of(place.plugin);
+        Ok(Editable {
+            text: lines_of(&info, values),
+            problem: shown(&info, values).1,
+            setting: info.setting,
+        })
+    }
+
+    /// Writes this value, unless it is the one that counts already.
+    pub fn store(&mut self, place: Place, value: &Value) -> Result<(), SwitchError> {
+        self.set(place, |info, values| {
+            (shown(info, values) != (value.clone(), None)).then(|| value.clone())
+        })
+    }
+
     fn set(
         &mut self,
         place: Place,
@@ -336,21 +500,55 @@ impl Switches {
         let info = info.ok_or(SwitchError::NoSetting)?;
         let text = std::fs::read_to_string(&self.file)?;
         let states = States::of(&text)?;
-        if let Some(new) = new(info, states.values.get(place.plugin)) {
+        if let Some(new) = new(info, states.values_of(place.plugin)) {
             replace(&self.file, with_value(&text, place, &new)?.as_bytes())?;
             // Not the value, which may be a secret.
             tracing::info!(?place, "set");
         }
+        self.read = None;
+        Ok(())
+    }
+
+    /// Writes what was typed into text fields, except for what is no value for its setting.
+    pub fn type_in(
+        &mut self,
+        texts: &[(Subject, &'static str, String)],
+    ) -> Result<(), SwitchError> {
+        let old = std::fs::read_to_string(&self.file)?;
+        let states = States::of(&old)?;
+        let mut new = old.clone();
+        for (plugin, key, text) in texts {
+            let place = Place {
+                plugin: *plugin,
+                key,
+            };
+            let settings = self.info(*plugin)?;
+            let info = settings.iter().find(|info| info.key == *key);
+            let info = info.ok_or(SwitchError::NoSetting)?;
+            let Ok(value) = typed(&info.setting, text) else {
+                continue;
+            };
+            let counts = shown(info, states.values_of(*plugin));
+            if counts != (value.clone(), None) {
+                new = with_value(&new, place, &value)?;
+                // Not the value, which may be a secret.
+                tracing::info!(?place, "set");
+            }
+        }
+        if new != old {
+            replace(&self.file, new.as_bytes())?;
+        }
+        self.read = None;
         Ok(())
     }
 
     /// Takes out what the user has set for a plugin, but not whether it is on or approved.
-    pub fn clear(&mut self, plugin: &str) -> Result<(), SwitchError> {
+    pub fn clear(&mut self, plugin: Subject) -> Result<(), SwitchError> {
         let settings = self.info(plugin)?;
         let text = std::fs::read_to_string(&self.file)?;
         let keys = settings.iter().map(|info| info.key.as_str());
         replace(&self.file, without(&text, plugin, keys)?.as_bytes())?;
-        tracing::info!(plugin, "back to the defaults");
+        tracing::info!(?plugin, "back to the defaults");
         Ok(())
     }
 }
@@ -379,6 +577,9 @@ mod tests {
         let off = with(FILE, Switch::Plugin(0), false).unwrap();
         assert_eq!(off, FILE.replace("enabled = true", "enabled = false"));
         assert_eq!(with(&off, Switch::Plugin(0), true).unwrap(), FILE);
+        let noted = "[general]\n# above\ndebug = true # behind\n";
+        let off = with(noted, Switch::Debug, false).unwrap();
+        assert_eq!(off, noted.replace("true", "false"));
 
         let ember = with(FILE, Switch::Preset(4), true).unwrap();
         assert!(ember.contains("# preset = \"plum\"  # b"), "{ember}");
@@ -459,7 +660,7 @@ mod tests {
     #[test]
     fn a_list_is_written_into_the_file() {
         let place = Place {
-            plugin: "p",
+            plugin: Subject::Mine("p"),
             key: "ids",
         };
         let new = serde_json::json!(["1", "a \"b\""]);
@@ -467,6 +668,106 @@ mod tests {
         let file: toml::Table = toml::from_str(&text).unwrap();
         let ids = file["user-plugins"]["p"]["ids"].as_array().unwrap();
         assert_eq!(ids, &["1".into(), "a \"b\"".into()]);
+    }
+
+    #[test]
+    fn a_list_keeps_its_lines_and_comments() {
+        let after = |list: &str, new: &[&str]| {
+            let place = Place {
+                plugin: Subject::Mine("p"),
+                key: "ids",
+            };
+            let file = format!("[user-plugins.p]\n# all\nids = {list} # end\nn = 1\n");
+            let text = with_value(&file, place, &serde_json::json!(new)).unwrap();
+            let read: toml::Table = toml::from_str(&text).unwrap();
+            let read = read["user-plugins"]["p"]["ids"].as_array().unwrap().clone();
+            let read: Vec<_> = read
+                .iter()
+                .map(|item| item.as_str().map_or(item.to_string(), str::to_owned))
+                .collect();
+            assert_eq!(read, new, "{text}");
+            let list = text
+                .strip_prefix("[user-plugins.p]\n# all\nids = ")
+                .and_then(|text| text.strip_suffix(" # end\nn = 1\n"));
+            list.unwrap_or_else(|| panic!("{text}")).to_owned()
+        };
+        let lines = "[\n  'a', # one\n  # two\n  2,\n  \"c\", # three\n]";
+        assert_eq!(after(lines, &["a", "2", "c"]), lines);
+        assert_eq!(
+            after(lines, &["a", "b", "c"]),
+            lines.replace("2,", "\"b\",")
+        );
+        assert_eq!(
+            after(lines, &["a", "2", "b", "c"]),
+            lines.replace("  2,\n", "  2,\n  \"b\",\n")
+        );
+        for fewer in [&["a", "c"][..], &["2", "c"], &["a"], &["c"], &[], &["x"]] {
+            let text = after(lines, fewer);
+            for comment in ["# one\n", "# two\n", "# three\n"] {
+                assert_eq!(text.matches(comment).count(), 1, "{fewer:?}: {text}");
+            }
+        }
+        assert_eq!(after("[\"a\"]", &["x", "a", "b"]), r#"["x", "a", "b"]"#);
+        assert_eq!(after("[]", &["a", "b"]), r#"["a", "b"]"#);
+        assert_eq!(after("[\"a\", \"b\"]", &["a"]), r#"["a"]"#);
+        assert_eq!(
+            after("[\n  \"a\"\n]", &["a", "b"]),
+            "[\n  \"a\",\n  \"b\"\n]"
+        );
+        assert_eq!(after("[\n  \"a\",\n  \"b\"\n]", &["a"]), "[\n  \"a\"\n]");
+        // A comment without a comma before it.
+        assert!(after("[\n  \"a\" # one\n]", &["a", "b"]).contains("# one\n"));
+        assert!(after("[\n  \"a\" # one\n]", &[]).contains("# one\n"));
+        // What is no list is replaced.
+        assert_eq!(after("\"a\"", &["a"]), r#"["a"]"#);
+    }
+
+    #[test]
+    fn a_value_is_edited_as_a_text() {
+        let folder = std::env::temp_dir().join(format!("pawcord-edits-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let config = folder.join(CONFIG_FILE);
+        let before = "# top\n[user-plugins.a]\n# tint\nc = \"red\" # wrong\nl = [1, 2]\n";
+        std::fs::write(&config, before).unwrap();
+        let state = r##"{"plugins":[{"id":"a","name":"A","version":"1","author":"m","about":"","problem":null,
+            "settings":[{"key":"c","type":"color","label":"C","default":"#000000","value":"#000000"},
+                        {"key":"l","type":"list","label":"L","default":[],"value":["old"]},
+                        {"key":"t","type":"string","multiline":true,"label":"T","default":"x","value":"x"}]}]}"##;
+        std::fs::write(folder.join(STATE_FILE), state).unwrap();
+        let mut switches = Switches::new(&folder);
+        let place = |key| Place {
+            plugin: Subject::Mine("a"),
+            key,
+        };
+        let file = || std::fs::read_to_string(&config).unwrap();
+
+        let colour = switches.editable(place("c")).unwrap();
+        assert_eq!(colour.text, "red");
+        assert!(colour.problem.is_some());
+        // Not what the launcher said last.
+        assert_eq!(switches.editable(place("l")).unwrap().text, "1\n2");
+        assert_eq!(switches.editable(place("t")).unwrap().text, "x");
+        assert!(switches.editable(place("gone")).is_err());
+
+        // What counts already is not written.
+        let same = serde_json::json!(["1", "2"]);
+        switches.store(place("l"), &same).unwrap();
+        switches.store(place("t"), &"x".into()).unwrap();
+        assert_eq!(file(), before);
+
+        switches.store(place("c"), &"#aabbcc".into()).unwrap();
+        assert_eq!(file(), before.replace("red", "#aabbcc"));
+        // The page shows it at once.
+        assert_eq!(switches.known().states.values["a"]["c"], "#aabbcc");
+        switches.store(place("t"), &"one\n\ntwo\n".into()).unwrap();
+        assert_eq!(switches.editable(place("t")).unwrap().text, "one\n\ntwo\n");
+        assert!(file().starts_with(&before.replace("red", "#aabbcc")));
+
+        std::fs::write(&config, "port = ").unwrap();
+        assert!(switches.editable(place("c")).is_err());
+        assert!(switches.store(place("c"), &"#000000".into()).is_err());
+        assert_eq!(file(), "port = ");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -483,7 +784,10 @@ mod tests {
                         {"key":"t","type":"string","label":"T","default":"x\ny","value":"x\ny"}]}]}"#;
         std::fs::write(folder.join(STATE_FILE), state).unwrap();
         let mut switches = Switches::new(&folder);
-        let place = |key| Place { plugin: "a", key };
+        let place = |key| Place {
+            plugin: Subject::Mine("a"),
+            key,
+        };
         // Faster than the launcher, whose file still says 5.
         for _ in 0..4 {
             switches.turn(place("n"), Turn::Up).unwrap();
@@ -499,16 +803,53 @@ mod tests {
         assert_eq!(known.states.values["a"]["n"], 7);
         assert!(switches.turn(place("gone"), Turn::Up).is_err());
 
-        switches.clear("a").unwrap();
+        switches.clear(Subject::Mine("a")).unwrap();
         let text = std::fs::read_to_string(&config).unwrap();
         assert_eq!(text, before.replace("n = 5 # five\n", ""));
         // Also for a plugin without a table.
         std::fs::write(&config, FILE).unwrap();
-        switches.clear("a").unwrap();
+        switches.clear(Subject::Mine("a")).unwrap();
         assert_eq!(std::fs::read_to_string(&config).unwrap(), FILE);
         switches.turn(place("n"), Turn::Down).unwrap();
         let text = std::fs::read_to_string(&config).unwrap();
         assert_eq!(text, format!("{FILE}\n[user-plugins.a]\nn = 1\n"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_built_in_plugin_has_settings_in_its_own_table() {
+        let folder = std::env::temp_dir().join(format!("pawcord-built-in-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let config = folder.join(CONFIG_FILE);
+        std::fs::write(&config, "[plugins.CustomRPC]\nenabled = true\n").unwrap();
+        let place = PLUGINS.iter().position(|p| p.name == "CustomRPC").unwrap();
+        let plugin = Subject::BuiltIn(place);
+        let mut switches = Switches::new(&folder);
+        switches
+            .turn(
+                Place {
+                    plugin,
+                    key: "type",
+                },
+                Turn::Up,
+            )
+            .unwrap();
+        switches
+            .write_out(Place {
+                plugin,
+                key: "name",
+            })
+            .unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(
+            text,
+            "[plugins.CustomRPC]\nenabled = true\ntype = \"streaming\"\nname = \"\"\n"
+        );
+        let states = switches.known().states;
+        assert_eq!(states.values_of(plugin).unwrap()["type"], "streaming");
+        switches.clear(plugin).unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(text, "[plugins.CustomRPC]\nenabled = true\n");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

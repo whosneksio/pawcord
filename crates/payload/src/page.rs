@@ -23,16 +23,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use pawcord_hooks::{Detour, HookGuard, Resolved, Strategy, Target};
+use pawcord_plugin_api::Value;
 use pawcord_plugin_api::page::{Action, STATE_FILE};
 use pawcord_scanner::{Fingerprint, PeImage, Rva, Scanner, Tolerance};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 
-use crate::editor::dialog;
-use crate::switches::{Known, Switches};
+use crate::editor::{dialog, form, value};
+use crate::switches::{Editable, FRESH, Known, Switches};
 use crate::tabs::{
-    Act, Block, Button, COLUMNS, Content, End, FIRST, Report, Row, Subject, Tab, View, fits, head,
+    Act, Block, Button, COLUMNS, Card, Content, End, FIRST, PICTURES, Report, Row, Subject, Tab,
+    Tone, View, head, input_texts,
 };
-use crate::{native, sidebar};
+use crate::{knobs, native, sidebar};
 
 pub const FEATURE: &str = "pawcord page in the settings";
 pub const PAGE: u8 = 16;
@@ -192,7 +194,16 @@ const OWN_COLOUR: u32 = 10;
 
 /// Where an element's style has what [`Parts::style`] changes. `ui_flex`, `ui_column` and `ui_gap` write to places
 /// between and behind these, so an update that moves them is noticed.
-mod style {
+pub mod style {
+    /// Two lengths, between lines and between columns.
+    pub const GAP: usize = 0x1b8;
+    /// Four lengths: top, right, bottom and left.
+    pub const PADDING: usize = 0x198;
+    pub const DISPLAY: usize = 0x277;
+    pub const FLEX: u8 = 1;
+    pub const DIRECTION: usize = 0x278;
+    pub const LINE: u8 = 0;
+    pub const COLUMN: u8 = 1;
     /// Four pairs of a kind, where 0 is pixels, and a number.
     pub const CORNERS: usize = 0x130;
     /// A kind, where 0 is one plain colour, and that colour: hue, saturation, lightness and opacity.
@@ -247,6 +258,10 @@ fn hsla(colour: u32) -> [f32; 4] {
 }
 
 const BANNER: u32 = 0x4f46c8;
+/// The side of the square in place of the picture of an activity.
+pub const PICTURE: u8 = 56;
+/// Between the edge of the card and what is in it. The picture is in its corner.
+pub const CARD_EDGE: u8 = 12;
 const BANNER_HEIGHT: f32 = 120.0;
 /// Tracks across the banner: from the right, from the top, size and colour. They get closer.
 const PAWS: [(f32, f32, f32, u32); 4] = [
@@ -313,10 +328,14 @@ enum Place {
 
 /// What Phoenix's functions have to open after a click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Next {
+pub enum Next {
     Nothing,
     CssEditor,
     Dialog,
+    /// New texts for the text fields in the window over the page.
+    Fields,
+    /// The editor for one setting.
+    Value(knobs::Place),
 }
 
 /// Phoenix's functions for elements.
@@ -783,6 +802,9 @@ impl Parts {
                 Block::Text(text) => (self.text)(&Text::new(text), colours),
                 Block::Note(tone, text) => self.coloured(SMALL, text, tone.colour(), colours),
                 Block::Banner(title, about) => self.banner(title, about, colours),
+                Block::Card(card) => self.card(card, colours),
+                // Only in the window, which draws them itself.
+                Block::Inputs(_) => (self.node)(),
                 Block::Grid(buttons) => self.grid(buttons, colours),
                 Block::Buttons(buttons) => {
                     let mut line = (self.gap)((self.flex)((self.node)()), (self.pixels)(8));
@@ -903,6 +925,71 @@ impl Parts {
         }
     }
 
+    /// Room around what is in an element.
+    ///
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn padded(&self, node: Node, room: f32) -> Node {
+        let sides: [_; 4] =
+            std::array::from_fn(|side| (style::PADDING + 8 * side, Length::Pixels(room)));
+        // SAFETY: passed on.
+        unsafe { self.sized(node, &sides) }
+    }
+
+    /// # Safety
+    /// As [`Self::row`].
+    unsafe fn card(&self, card: &Card, colours: *const u8) -> Node {
+        // SAFETY: as above. The lengths are where `style` says.
+        unsafe {
+            let Some(style) = self.style else {
+                // The colours below are for the card's own background.
+                return (self.text)(&Text::new(card.name), colours);
+            };
+            let zoom = (self.pixels)(1);
+            let mut texts = self.stack(2);
+            texts = self.sized(texts, &[(style::LEAST_WIDTH, Length::Pixels(0.0))]);
+            texts = (self.add)(texts, self.coloured(SMALL, card.kind, 0xb5bac1, colours));
+            texts = (self.add)(texts, self.coloured(SMALL, card.name, 0xffffff, colours));
+            for line in &card.lines {
+                texts = (self.add)(texts, self.coloured(SMALL, line, 0xdbdee1, colours));
+            }
+            if let Some(timer) = card.timer {
+                let green = Tone::Good.colour();
+                texts = (self.add)(texts, self.coloured(SMALL, timer, green, colours));
+            }
+            // The real ones are laid over it, see `form::Column::add_pictures`.
+            let side = Length::Pixels((self.pixels)(PICTURE));
+            // One that can be seen through must not be on a bright colour.
+            let colour = if card.pictures[0].is_some() {
+                0x2e3035
+            } else {
+                BANNER
+            };
+            let picture = self.filled((self.node)(), colour, 8.0 * zoom);
+            let size = [
+                (style::WIDTH, side),
+                (style::LEAST_WIDTH, side),
+                (style::HEIGHT, side),
+            ];
+            let picture = self.sized(picture, &size);
+            let line = (self.gap)((self.flex)((self.node)()), (self.pixels)(12));
+            let line = (self.add)((self.add)(line, picture), texts);
+
+            let full = [(style::WIDTH, Length::Part(1.0))];
+            let mut whole = self.filled(self.stack(8), 0x232428, 8.0 * zoom);
+            whole = self.padded(self.sized(whole, &full), (self.pixels)(CARD_EDGE));
+            whole = (self.add)(whole, line);
+            for label in &card.buttons {
+                let mut button = self.filled(self.stack(0), 0x4e5058, 4.0 * zoom);
+                button = self.padded(self.sized(button, &full), 6.0 * zoom);
+                style(&mut button).add(style::ALIGN).write(style::CENTRE);
+                button = (self.add)(button, self.coloured(SMALL, label, 0xffffff, colours));
+                whole = (self.add)(whole, button);
+            }
+            whole
+        }
+    }
+
     /// # Safety
     /// As [`Self::row`].
     unsafe fn grid(&self, buttons: &[Button], colours: *const u8) -> Node {
@@ -945,11 +1032,15 @@ impl Parts {
 
     /// # Safety
     /// As [`Self::row`].
-    unsafe fn content(&self, content: &Content, colours: *const u8) -> Node {
+    unsafe fn content<'a>(
+        &self,
+        sections: impl Iterator<Item = &'a [Block]>,
+        colours: *const u8,
+    ) -> Node {
         // SAFETY: passed on.
         unsafe {
             let mut page = self.stack(32);
-            for blocks in &content.sections {
+            for blocks in sections {
                 let mut section = self.stack(8);
                 for block in blocks {
                     section = (self.add)(section, self.block(block, colours));
@@ -1036,31 +1127,81 @@ pub fn dialog_content() -> Option<(&'static str, &'static str, Content)> {
     let mut shown = SHOWN.get()?.lock().unwrap_or_else(|e| e.into_inner());
     let known = shown.known();
     let (title, about) = head(subject, &known)?;
-    let content = Content::of_plugin(subject, view.asked, &known);
+    let content = Content::of_plugin(subject, view.asked, &known, form::is_on());
     shown.dialog_acts.clone_from(&content.acts);
     Some((title, about, content))
 }
 
-/// The element for [`dialog_content`]. `None` if the page is not prepared.
+/// The plugin in the window over the page, and what its text fields should hold.
+pub fn dialog_texts() -> Option<(Subject, Vec<(&'static str, String)>)> {
+    let subject = dialog_view().plugin?;
+    let mut shown = SHOWN.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    // Not what was read before the last click.
+    shown.switches.forget();
+    let texts = input_texts(subject, &shown.known());
+    Some((subject, texts))
+}
+
+/// Writes what was typed into the text fields to `config.toml`.
+pub fn type_in(typed: &[(Subject, &'static str, String)]) {
+    let Some(shown) = SHOWN.get() else { return };
+    let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(error) = shown.switches.type_in(typed) {
+        tracing::warn!(%error, "what was typed is not saved");
+    } else if typed.iter().any(|(_, key, _)| PICTURES.contains(key)) {
+        // The launcher asks Discord where they are.
+        draw_news(shown.folder.join(STATE_FILE));
+    }
+}
+
+/// What the editor for one setting starts with. Reads files, so not on the UI thread.
+pub fn editable(place: knobs::Place) -> Result<Editable, String> {
+    let shown = SHOWN.get().ok_or("the page is not there")?;
+    let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
+    let file = shown.switches.editable(place);
+    file.map_err(|error| error.to_string())
+}
+
+/// Writes one setting to `config.toml`. As [`editable`].
+pub fn store(place: knobs::Place, value: &Value) -> Result<(), String> {
+    let shown = SHOWN.get().ok_or("the page is not there")?;
+    let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = shown.switches.store(place, value);
+    stored.map_err(|error| error.to_string())?;
+    if PICTURES.contains(&place.key) {
+        draw_news(shown.folder.join(STATE_FILE));
+    }
+    Ok(())
+}
+
+/// Pixels at the size that the user has set for the app. `None` if the page is not prepared.
+///
+/// # Safety
+/// Only on Phoenix's UI thread, and outside of a [`HookGuard`].
+pub unsafe fn pixels(pixels: u8) -> Option<f32> {
+    // SAFETY: the caller's promise.
+    Some(unsafe { (PARTS.get()?.pixels)(pixels) })
+}
+
+/// An element for some sections of [`dialog_content`]. `None` if the page is not prepared.
 ///
 /// # Safety
 /// Only while Phoenix is drawing, with its app, and outside of a [`HookGuard`]. Phoenix has to take it over.
-pub unsafe fn draw(content: &Content, app: *mut c_void) -> Option<*mut c_void> {
+pub unsafe fn draw(sections: &[&[Block]], app: *mut c_void) -> Option<*mut c_void> {
     let parts = PARTS.get()?;
     // SAFETY: the caller's promise.
-    Some(unsafe { parts.content(content, parts.colours(app)) })
+    Some(unsafe { parts.content(sections.iter().copied(), parts.colours(app)) })
 }
 
-/// Does what a click in the window over the page is for.
-pub fn dialog_click(message: u8) {
-    carry_out(Place::Dialog, message);
+/// Does what a click in the window over the page is for. Says what is left to do, as [`carry_out`].
+pub fn dialog_click(message: u8) -> Option<Next> {
+    carry_out(Place::Dialog, message)
 }
 
-/// Shows the settings of a plugin: in a window over the page, if there is one and they have room in it.
-fn configure(subject: Option<Subject>, shown: &mut Shown, view: &mut View) -> Next {
+/// Shows the settings of a plugin: in a window over the page, if there is one.
+fn configure(subject: Option<Subject>, view: &mut View) -> Next {
     if let Some(subject) = subject
         && dialog::is_on()
-        && fits(subject, &shown.known())
     {
         *dialog_view() = View {
             plugin: Some(subject),
@@ -1089,7 +1230,7 @@ fn carry_out(place: Place, message: u8) -> Option<Next> {
     );
     match act {
         Act::AskReset | Act::AskRestart | Act::AskDefaults | Act::AskClear => {}
-        Act::Configure(subject) => next = configure(subject, &mut shown, &mut view),
+        Act::Configure(subject) => next = configure(subject, &mut view),
         Act::Turn(place, turn) => {
             if let Err(error) = shown.switches.turn(place, turn) {
                 tracing::warn!(%error, ?place, "not set");
@@ -1097,8 +1238,9 @@ fn carry_out(place: Place, message: u8) -> Option<Next> {
         }
         Act::Defaults(plugin) => {
             if let Err(error) = shown.switches.clear(plugin) {
-                tracing::warn!(%error, plugin, "not back to the defaults");
+                tracing::warn!(%error, ?plugin, "not back to the defaults");
             }
+            next = Next::Fields;
         }
         Act::Edit(place) => {
             if let Err(error) = shown.switches.write_out(place) {
@@ -1106,6 +1248,7 @@ fn carry_out(place: Place, message: u8) -> Option<Next> {
             }
             ask(Action::OpenConfig, &shown.folder);
         }
+        Act::EditHere(place) => next = Next::Value(place),
         Act::EditCss => next = Next::CssEditor,
         Act::TestToast => crate::toasts::test(),
         Act::Open(tab) => view.open(Some(tab)),
@@ -1149,12 +1292,14 @@ fn draw_news(state: PathBuf) {
                 let now = written();
                 if now != last {
                     last = now;
+                    // Until then, a drawing may still get what was read before.
+                    thread::sleep(FRESH);
                     crate::toasts::on_ui_thread(crate::quick::redraw);
                 }
             }
         });
     if let Err(error) = spawned {
-        tracing::warn!(%error, "the page shows the reloaded plugins after the next click");
+        tracing::warn!(%error, "the page shows what is new after the next click");
     }
 }
 
@@ -1232,7 +1377,8 @@ unsafe extern "C-unwind" fn render(page: *const c_void, context: *const Context)
     };
     // SAFETY: Phoenix is drawing this page in this app.
     unsafe {
-        let ours = parts.content(&content, parts.colours(app));
+        let sections = content.sections.iter().map(Vec::as_slice);
+        let ours = parts.content(sections, parts.colours(app));
         if phoenix_has_its_own() && !sidebar::is_on() {
             (parts.add)(ours, original(page, context))
         } else {
@@ -1257,7 +1403,8 @@ unsafe extern "C-unwind" fn message(phase: u8, click: *const Click) -> usize {
             match next {
                 Some(Next::CssEditor) => crate::editor::open(window, app),
                 Some(Next::Dialog) => dialog::open(window, app),
-                Some(Next::Nothing) | None => {}
+                Some(Next::Value(place)) => value::open(window, app, place, false),
+                Some(Next::Nothing | Next::Fields) | None => {}
             }
             redraw(app, sidebar::settings_view().unwrap_or(*page));
         }

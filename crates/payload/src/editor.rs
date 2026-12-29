@@ -11,6 +11,8 @@
 //! [`crate::page`], Phoenix's functions must not be called inside a [`HookGuard`].
 
 pub mod dialog;
+pub mod form;
+pub mod value;
 
 use std::ffi::c_void;
 use std::mem::MaybeUninit;

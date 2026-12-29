@@ -39,6 +39,21 @@ persist_days = 30
 [plugins.PhoenixAccess]
 enabled = false
 
+# Shows an activity of your own on your profile. The page Plugins in Phoenix lists all settings. Changes work at once.
+[plugins.CustomRPC]
+enabled = false
+# type = "playing"           # playing, streaming, listening, watching or competing
+# name = "Trolley Surfer"    # nothing is shown without it
+# details = "Tryharding"
+# state = "In a party"
+# party_size = 1
+# party_max = 4
+# timer = "now"              # none, now, clock or custom, with start and end in milliseconds since 1970
+# application_id = "1108588077900898414"
+# large_image = "lastfm-large" # the name of an asset of that application, or a link
+# button1_text = "Click me"
+# button1_url = "https://example.com"
+
 # Colours for Phoenix's dark themes. Restart Phoenix after a change.
 [theme]
 # preset = "plum"            # black, moss, plum, abyss or ember

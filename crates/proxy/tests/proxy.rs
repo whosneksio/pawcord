@@ -16,8 +16,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use pawcord_cert::{CertAuthority, crypto_provider};
 use pawcord_plugin_api::bridge::DELETED_MARK;
 use pawcord_plugin_api::{
-    ApiRequest, DispatchEvent, GatewayAction, HttpAction, Interests, Plugin, Route, Value,
-    async_trait,
+    ApiRequest, DispatchEvent, GatewayAction, HttpAction, Interests, Plugin, PluginContext,
+    PluginError, Route, Value, async_trait,
 };
 use pawcord_proxy::{Proxy, Switches, Upstream};
 use rustls::pki_types::ServerName;
@@ -89,6 +89,7 @@ async fn discord_answers(
         .headers()
         .get(header::ACCEPT_ENCODING)
         .is_some_and(|value| value == "gzip");
+    let login = request.headers().get(header::AUTHORIZATION).cloned();
     let sent = request.into_body().collect().await?.to_bytes();
     reached
         .lock()
@@ -96,6 +97,13 @@ async fn discord_answers(
         .push(format!("{method} {host}{path}"));
     let body = if path.ends_with("/messages") && method == Method::GET {
         Bytes::from(history())
+    } else if path.ends_with("/external-assets") {
+        let login = login
+            .as_ref()
+            .map_or("nobody", |login| login.to_str().unwrap());
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        let path = format!("external/{login}/{}", sent["urls"][0].as_str().unwrap());
+        Bytes::from(json!([{ "url": sent["urls"][0], "external_asset_path": path }]).to_string())
     } else {
         Bytes::from(json!({ "sent": String::from_utf8_lossy(&sent) }).to_string())
     };
@@ -206,7 +214,8 @@ impl World {
             .unwrap();
         let request = Request::builder()
             .method(method)
-            .header(header::ACCEPT_ENCODING, "gzip, br");
+            .header(header::ACCEPT_ENCODING, "gzip, br")
+            .header(header::AUTHORIZATION, "me");
         let body = Full::new(Bytes::from(body.to_owned()));
         let response = if http2 {
             let (mut sender, connection) =
@@ -309,6 +318,49 @@ async fn nothing_but_discord_is_reachable() {
 }
 
 struct Awkward;
+
+/// Has a picture taken in as soon as it starts.
+struct Picture(mpsc::UnboundedSender<String>);
+
+#[async_trait]
+impl Plugin for Picture {
+    fn name(&self) -> &'static str {
+        "Picture"
+    }
+
+    fn interests(&self) -> Interests {
+        Interests::default()
+    }
+
+    async fn start(&self, context: PluginContext) -> Result<(), PluginError> {
+        let (sender, discord) = (self.0.clone(), context.injector);
+        tokio::spawn(
+            async move { sender.send(discord.external_asset("5", "a.png").await.unwrap()) },
+        );
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn pictures_wait_for_the_users_login() {
+    let (sender, mut paths) = mpsc::unbounded_channel();
+    let world = world(vec![Arc::new(Picture(sender))]).await;
+    // One for the CDN has no login that is meant for the API.
+    world
+        .ask(true, Method::GET, "cdn.discordapp.com", "/a", "")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(world.reached(), ["GET cdn.discordapp.com/a"]);
+    world
+        .ask(true, Method::GET, "discord.com", "/api/v9/users/@me", "")
+        .await
+        .unwrap();
+    assert_eq!(paths.recv().await.unwrap(), "external/me/a.png");
+    let reached = world.reached();
+    let asked = "POST discord.com/api/v9/applications/5/external-assets".to_owned();
+    assert!(reached.contains(&asked), "{reached:?}");
+}
 
 #[async_trait]
 impl Plugin for Awkward {
@@ -824,4 +876,66 @@ async fn plugins_turn_on_and_off_while_connected() {
             .await;
         assert_eq!(answer.is_err(), on);
     }
+}
+
+#[tokio::test]
+async fn an_own_activity_comes_and_goes_with_the_settings() {
+    let config: pawcord_builtin::PluginConfigs =
+        toml::from_str("[CustomRPC]\nenabled = true\nname = 'Trolley Surfer'").unwrap();
+    let plugins = pawcord_builtin::all(&config, None).unwrap();
+    let plugins: Vec<_> = plugins.into_iter().map(|(plugin, _)| plugin).collect();
+    let find = |plugin: &&Arc<dyn Plugin>| plugin.name() == "CustomRPC";
+    let plugin = plugins.iter().find(find).unwrap().clone();
+    let mut world = world(plugins).await;
+    let (mut phoenix, mut discord) = world.gateway("&encoding=json&compress=zlib-stream").await;
+    let (mut sends, mut receives) = (Streams::new(true), Streams::new(true));
+
+    let login = json!({ "op": 2, "d": { "token": "t", "presence": { "status": "unknown", "activities": [] } } });
+    phoenix
+        .send(Message::Text(login.to_string().into()))
+        .await
+        .unwrap();
+    async fn told(discord: &mut DiscordSocket) -> Value {
+        let message = tokio::time::timeout(Duration::from_secs(10), discord.next()).await;
+        serde_json::from_str(message.unwrap().unwrap().unwrap().to_text().unwrap()).unwrap()
+    }
+    let got = told(&mut discord).await;
+    assert_eq!(got["d"]["token"], "t");
+    let activity = &got["d"]["presence"]["activities"][0];
+    assert_eq!(activity["name"], "Trolley Surfer");
+
+    sends.send(&mut discord, 1, "READY", json!({})).await;
+    receives.receive(&mut phoenix).await;
+    let presence = json!({ "op": 3, "d": { "status": "idle", "activities": [] } });
+    phoenix
+        .send(Message::Text(presence.to_string().into()))
+        .await
+        .unwrap();
+    let got = told(&mut discord).await;
+    assert_eq!(got["d"]["activities"].as_array().unwrap().len(), 1);
+
+    // Without a word from Phoenix, and the first change is not lost to the second.
+    let mut own = config["CustomRPC"].clone();
+    for details in ["one", "two"] {
+        own.settings.insert("details".into(), details.into());
+        plugin.configure(&own, true).await.unwrap();
+    }
+    let mut got = told(&mut discord).await;
+    if got["d"]["activities"][0]["details"] == "one" {
+        got = told(&mut discord).await;
+    }
+    assert_eq!(
+        (&got["op"], &got["d"]["status"]),
+        (&json!(3), &json!("idle"))
+    );
+    assert_eq!(got["d"]["activities"].as_array().unwrap().len(), 1);
+    assert_eq!(got["d"]["activities"][0]["details"], "two");
+
+    world.switches.set("CustomRPC", false);
+    plugin.configure(&own, false).await.unwrap();
+    let mut got = told(&mut discord).await;
+    if got["d"]["activities"] != json!([]) {
+        got = told(&mut discord).await;
+    }
+    assert_eq!(got, presence);
 }

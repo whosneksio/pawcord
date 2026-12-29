@@ -110,6 +110,8 @@ enum Order {
         on: bool,
     },
     Open,
+    /// Something else that has to do with files.
+    Do(Box<dyn FnOnce() + Send>),
 }
 
 /// What is known about the file, for the page and the editor.
@@ -234,6 +236,15 @@ pub fn save(text: String, on: bool) {
 /// Has the launcher open the file in the user's own editor.
 pub fn open_file() {
     order(Order::Open);
+}
+
+/// Has the thread run this, which must not panic. Waits for nothing. `false` if there is no thread.
+pub fn off_ui_thread(job: impl FnOnce() + Send + 'static) -> bool {
+    let Some(thread) = ORDERS.get() else {
+        return false;
+    };
+    let thread = thread.lock().unwrap_or_else(|e| e.into_inner());
+    thread.send(Order::Do(Box::new(job))).is_ok()
 }
 
 fn order(order: Order) {
@@ -403,6 +414,7 @@ impl<'a> Worker<'a> {
             }
             match orders.recv_timeout(PAUSE) {
                 Ok(Order::Open) => crate::page::ask(Action::OpenQuickCss, &self.folder),
+                Ok(Order::Do(job)) => job(),
                 Ok(Order::Save { text, on }) => {
                     let saved = self.save(&text, on);
                     self.seen = None;

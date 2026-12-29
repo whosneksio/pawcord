@@ -56,7 +56,7 @@ Choose **Reload Plugins** on the page Plugins of pawcord's settings after:
 - adding a new plugin folder,
 - fixing a manifest that failed to parse, or removing a plugin folder,
 - expanding `[interests]`, or
-- adding the `current_user` or `names` permission. If no plugin had it before, restart Discord too: ids and names come with the login.
+- adding the `current_user`, `names`, `voice` or `presence` permission. If no plugin had it before, restart Discord too: what they show comes with the login.
 
 It stops all user plugins and starts them again. pawcord and Discord keep running.
 
@@ -93,17 +93,19 @@ It stops all user plugins and starts them again. pawcord and Discord keep runnin
 | `inject_events` | `pawcord.gateway.inject`, `pawcord.gateway.injectAll` |
 | `current_user` | `pawcord.state.currentUserId` |
 | `names` | `pawcord.state.channel`, `.guild`, `.user` |
+| `voice` | `pawcord.state.voiceState`, `.voiceChannelUsers` |
+| `presence` | `pawcord.state.presence` |
 
 ### Settings
 
 | `type` | Extra keys | JS type | Settings UI control |
 |---|---|---|---|
 | `bool` | - | `boolean` | Toggle switch |
-| `string` | `multiline` | `string` | Text preview + button to open `config.toml` |
-| `number` | `min`, `max`, `step` | `number` | `-` / `+` buttons (`step` defaults to `1`) |
+| `string` | `multiline` | `string` | Text field; with `multiline`, text preview + **Edit** |
+| `number` | `min`, `max`, `step` | `number` | Text field; a whole `step` allows whole numbers only |
 | `select` | `options` (required) | `string` | Option buttons, or `<` / `>` if > 4 or long |
-| `color` | `options` | `string` (`"#1b1420"`) | Swatch + `<` / `>` (`options` or 10 defaults) + button to open `config.toml` |
-| `list` | - | `string[]` | Text preview + button to open `config.toml` |
+| `color` | `options` | `string` (`"#1b1420"`) | Swatch + `<` / `>` (`options` or 10 defaults) + **Edit** for any other (`#rrggbb` or `#rgb`) |
+| `list` | - | `string[]` | Text preview + **Edit**, one item per line |
 
 Every setting requires `label` and `default` (`description` is optional). Keys `enabled` and `allow_unsafe` are reserved. In a `list`, whole numbers such as unquoted ids become strings.
 
@@ -119,6 +121,7 @@ export const settings = defineSettings({
 - Call `defineSettings` once at top level before the first `pawcord.settings.get`. `export` is optional; exporting a plain object without `defineSettings` has no effect (logged).
 - If a key exists in both `manifest.toml` and `defineSettings`, the manifest wins (with a warning log).
 - Disabled plugins do not execute, so `defineSettings` entries only appear in the UI after the plugin has run at least once since `pawcord.exe` started. Manifest settings always show.
+- **Edit** opens the value in Discord and writes it on **Save**. Without that editor, as in Safe Mode, the button opens `config.toml` instead.
 - UI edits write straight to `config.toml` and fire `onChange` within ~1 s. **Reset to defaults** clears plugin keys while preserving `enabled` and `allow_unsafe`.
 
 ## Hooks & Actions
@@ -161,6 +164,12 @@ pawcord.state.currentUserId();                   // null pre-login (requires `cu
 pawcord.state.channel(id);                       // { id, name, type, guildId } or null (requires `names`)
 pawcord.state.guild(id);                         // { id, name } or null
 pawcord.state.user(id);                          // { id, name, username, bot } or null
+pawcord.state.voiceState(userId);                // { channelId, guildId, selfMute, ... } or null (requires `voice`)
+pawcord.state.voiceChannelUsers(channelId);      // ["id", ...]
+pawcord.state.presence(userId);                  // { status, activities, ... } or null (requires `presence`)
+
+pawcord.commands.register({ name: "note", description: "Keeps a text", run({ args, reply }) {} });
+pawcord.commands.enableHelp();                   // /pawcord lists the commands of all plugins
 
 const timer = setTimeout(() => {}, 5000);        // also setInterval, clearTimeout, clearInterval
 
@@ -181,6 +190,34 @@ pawcord.log.info("text", { or: "objects" });     // debug, info, warn, error; co
 
 `names` covers what Discord has told Phoenix since login: servers, channels, and up to 10,000 users. Direct messages have no channel name.
 
+### Voice and Presence
+
+- `voiceState`: `userId`, `channelId`, `guildId` (`null` in a call), `selfMute`, `selfDeaf`, `serverMute`, `serverDeaf`, `suppressed`, `video`, `streaming`.
+- `presence`: `userId`, `status` (`online`, `idle`, `dnd`, `offline`), and up to 8 `activities` with `type`, `name`, `details`, `state`. `null` means that Discord has not told Phoenix about this user; in large servers it tells only about some.
+- pawcord keeps 10,000 voice states and 10,000 presences, and forgets those it has not heard of for the longest time. Nothing is kept while no plugin has the permission.
+- Session ids, join secrets, parties and links are never part of it, not even for unsafe plugins.
+
+### Commands
+
+```js
+pawcord.commands.register({
+  name: "roll",
+  description: "Throws a die, such as /roll 20",
+  run({ args, reply }) {
+    reply(`You threw ${1 + Math.floor(Math.random() * (Number(args) || 6))}.`);
+  },
+});
+```
+
+- Needs `requests = [{ method = "POST", path = "/channels/*/messages", body = true }]` below `[interests]`. `onRequest` is optional then, and only sees messages that are no command of the plugin. Without it, at least one command has to be registered outside of functions.
+- `run` gets `{ name, args, channelId, req, reply }`. It has the limits of `onRequest`; for anything longer, return and call `reply` later.
+- The command is never sent, also if `run` throws or takes too long, or if the plugin was turned off after too many mistakes. To send something, return `allow()` or `modify({ json: { ...req.json, content } })`. A plugin that the user turns off has no commands: `/note ...` then goes out as text.
+- What was typed stays in the channel as a message that only you see, until Phoenix loads the channel again.
+- `reply(text)` shows a message like that with the permission `inject_events`, 2,000 characters at most. Without it, or while Phoenix is not connected, it is a toast. Returns `false` if neither worked.
+- Names have `a-z`, `0-9`, `-`, `_`, 32 characters at most, and belong to one plugin. A second `register` with the same name throws, so that a plugin with a name that is taken does not start and the page Plugins says why. A plugin can have 100.
+- pawcord does not know the commands of Phoenix itself and of bots. Choose names that they don't have.
+- `enableHelp(name = "pawcord")` adds a list of the commands of all plugins. If another plugin has the same list, it returns `false`.
+
 ### Logging
 
 - Writes to the console and `%LocalAppData%\pawcord\pawcord.log` (ANSI stripped in file):
@@ -197,7 +234,7 @@ pawcord.log.info("text", { or: "objects" });     // debug, info, warn, error; co
 
 ## Sandbox & Limits
 
-No `URL`, `fetch` global, browser APIs, Node APIs, or module imports.
+`URL`, `URLSearchParams`, `atob`, and `btoa` work as in a browser, except that `file:` URLs don't know the letters of drives and that errors are plain `Error`s with the name of the `DOMException`. There is no `fetch` global and there are no other browser APIs, Node APIs, or module imports.
 
 | Constraint | Limit |
 |---|---|
@@ -205,6 +242,7 @@ No `URL`, `fetch` global, browser APIs, Node APIs, or module imports.
 | Max script / request body / event / storage size | 1 MB |
 | Injected gateway events | 20 / s, plus 2 `injectAll` calls / s of 100 events each |
 | Timers at once | 50 |
+| Commands per plugin | 100 |
 | Log lines | 50 / s |
 | Toasts | 5 / 10 s |
 | Concurrent `pawcord.http.fetch` calls | 4 |

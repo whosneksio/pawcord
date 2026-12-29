@@ -7,6 +7,7 @@
 //! has allowed that in two places of `config.toml`: see [`Approval`].
 #![forbid(unsafe_code)]
 
+mod commands;
 mod engine;
 pub mod fetch;
 mod log_text;
@@ -16,6 +17,7 @@ mod plugin;
 pub mod replay;
 mod secrets;
 pub mod settings;
+mod states;
 mod storage;
 
 use std::collections::BTreeMap;
@@ -33,6 +35,7 @@ use manifest::{Manifest, Permission};
 use names::Names;
 pub use plugin::{Approval, Status};
 use plugin::{Places, Shared, UserPlugin};
+use states::States;
 
 /// The `tracing` target of what scripts write themselves, with the field `plugin`. The text may have colours,
 /// see [`plain`]. Below `pawcord`, so that a filter for all of pawcord has it too.
@@ -67,10 +70,10 @@ struct Loaded {
 }
 
 impl Loaded {
-    /// Nothing is kept about names while no plugin may ask for them.
-    fn wants_names(&self) -> bool {
+    /// Whether a plugin may ask for this. Nothing is kept for them before.
+    fn wants(&self, permission: Permission) -> bool {
         let mut plugins = self.plugins.iter();
-        plugins.any(|plugin| plugin.manifest().may(Permission::Names))
+        plugins.any(|plugin| plugin.manifest().may(permission))
     }
 
     fn find(&self, id: &str) -> Option<&Arc<UserPlugin>> {
@@ -87,7 +90,7 @@ pub struct Reloaded {
     /// How many there are, and how many were left out.
     pub all: usize,
     pub broken: usize,
-    /// Whether one of them asks for the user's id or for names, which come with the next login only.
+    /// Whether one of them asks for the user's id, names, voice or presence, which come with the next login only.
     pub needs_login: bool,
 }
 
@@ -247,8 +250,15 @@ impl UserPlugins {
         let loaded = self.loaded();
         let mut all: Vec<Arc<dyn Plugin>> = Vec::new();
         // First, so that the others find what is new in an event they are called for.
-        if loaded.wants_names() {
+        if loaded.wants(Permission::Names) {
             all.push(Arc::new(Names::keeper(self.shared.names.clone())));
+        }
+        states::lock(&self.shared.states).want(
+            loaded.wants(Permission::Voice),
+            loaded.wants(Permission::Presence),
+        );
+        if let Some(keeper) = States::keeper(&self.shared.states) {
+            all.push(Arc::new(keeper));
         }
         all.extend(loaded.plugins.iter().map(|plugin| plugin.clone() as _));
         all
@@ -270,7 +280,8 @@ impl UserPlugins {
             .lock()
             .unwrap_or_else(|broken| broken.into_inner())
             .is_some();
-        let wants_user = |plugin: &Arc<UserPlugin>| plugin.manifest().may(Permission::CurrentUser);
+        let mut from_login =
+            [Permission::Names, Permission::Voice, Permission::Presence].into_iter();
         let found = Reloaded {
             plugins: Vec::new(),
             new: (new.plugins.iter())
@@ -279,8 +290,8 @@ impl UserPlugins {
                 .collect(),
             all: new.plugins.len(),
             broken: new.broken.len(),
-            needs_login: (new.wants_names() && !old.wants_names())
-                || (!knows_user && new.plugins.iter().any(wants_user)),
+            needs_login: from_login.any(|what| new.wants(what) && !old.wants(what))
+                || (!knows_user && new.wants(Permission::CurrentUser)),
         };
         self.replace(new);
         Ok(Reloaded {

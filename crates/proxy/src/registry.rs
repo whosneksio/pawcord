@@ -2,18 +2,42 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::FutureExt;
-use http::Method;
+use http::header::{self, HeaderMap, HeaderName};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
 use pawcord_plugin_api::{
     ApiRequest, BoxFuture, ClientOp, DispatchEvent, EventInjector, GatewayAction, HttpAction,
-    InjectError, Interests, Plugin, PluginContext, Value,
+    InjectError, Interests, Plugin, PluginContext, PluginError, Value,
 };
-use tokio::sync::mpsc;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::{mpsc, watch};
 
+use crate::BoxError;
+use crate::upstream::{Resolver, Upstream};
+
+const API: &str = "https://discord.com/api/v9";
 const READY: &str = "READY";
+/// For what a plugin asks Discord's API itself. Phoenix may have to wait for it.
+const PATIENCE: Duration = Duration::from_secs(5);
+const MAX_ANSWER: usize = 1 << 20;
+/// What Phoenix says about itself and the user with each request.
+const LOGIN: [HeaderName; 5] = [
+    header::AUTHORIZATION,
+    header::USER_AGENT,
+    HeaderName::from_static("x-super-properties"),
+    HeaderName::from_static("x-discord-locale"),
+    HeaderName::from_static("x-discord-timezone"),
+];
 
 /// In the order in which they are called.
 type Entries = Arc<Vec<Arc<Entry>>>;
@@ -24,6 +48,8 @@ pub struct Registry {
     hub: Arc<Hub>,
     /// Whether this process has seen a READY. Without one the plugins know nothing about the session.
     pub seen_ready: AtomicBool,
+    /// The last one from Phoenix, as it was before the plugins. A resumed connection doesn't send it again.
+    presence: Mutex<Option<Value>>,
 }
 
 struct Entry {
@@ -109,12 +135,13 @@ pub struct Next {
 }
 
 impl Registry {
-    pub fn new(plugins: Vec<Arc<dyn Plugin>>) -> Self {
+    pub fn new(plugins: Vec<Arc<dyn Plugin>>, upstream: &Upstream) -> Self {
         let entries = plugins.into_iter().map(Entry::new).collect();
         Self {
             entries: RwLock::new(Arc::new(entries)),
-            hub: Arc::default(),
+            hub: Hub::new(upstream),
             seen_ready: AtomicBool::new(false),
+            presence: Mutex::default(),
         }
     }
 
@@ -311,6 +338,20 @@ impl Registry {
         }
     }
 
+    pub fn keep_presence(&self, presence: Option<Value>) {
+        *self
+            .presence
+            .lock()
+            .unwrap_or_else(|broken| broken.into_inner()) = presence;
+    }
+
+    pub fn presence(&self) -> Option<Value> {
+        self.presence
+            .lock()
+            .unwrap_or_else(|broken| broken.into_inner())
+            .clone()
+    }
+
     pub fn wants_client_op(&self, op: u64) -> bool {
         self.entries()
             .iter()
@@ -340,14 +381,91 @@ impl Registry {
     }
 }
 
-/// The open gateway connections, for events of our own.
-#[derive(Default)]
+/// What a gateway connection is told by plugins.
+#[derive(Clone)]
+pub enum Told {
+    /// Phoenix gets this.
+    Event(DispatchEvent),
+    /// Discord gets the presence again.
+    Presence,
+}
+
+type Answer = BoxFuture<Result<Value, PluginError>>;
+
+/// The open gateway connections, for events of our own, and a way to ask Discord.
 pub struct Hub {
-    connections: Mutex<Vec<mpsc::UnboundedSender<DispatchEvent>>>,
+    this: Weak<Self>,
+    connections: Mutex<Vec<mpsc::UnboundedSender<Told>>>,
+    client: Client<HttpsConnector<HttpConnector<Resolver>>, Full<Bytes>>,
+    /// The headers in [`LOGIN`] of Phoenix's last login. Only in memory, and only for [`Hub::external_asset`].
+    login: watch::Sender<Option<HeaderMap>>,
 }
 
 impl Hub {
-    pub fn join(&self, connection: mpsc::UnboundedSender<DispatchEvent>) {
+    fn new(upstream: &Upstream) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            connections: Mutex::default(),
+            client: Client::builder(TokioExecutor::new())
+                .http1_title_case_headers(true)
+                .build(upstream.http_connector()),
+            login: watch::Sender::new(None),
+        })
+    }
+
+    /// To be called with the headers of what Phoenix asks Discord's API.
+    pub fn note_login(&self, headers: &HeaderMap) {
+        let Some(login) = headers.get(header::AUTHORIZATION) else {
+            return;
+        };
+        self.login.send_if_modified(|known| {
+            let known_login = known.as_ref().and_then(|k| k.get(header::AUTHORIZATION));
+            if known_login == Some(login) {
+                return false;
+            }
+            let named = |name: HeaderName| {
+                let mut value = headers.get(&name)?.clone();
+                // Keeps it out of debug output.
+                value.set_sensitive(true);
+                Some((name, value))
+            };
+            *known = Some(LOGIN.into_iter().filter_map(named).collect());
+            true
+        });
+    }
+
+    fn ask(&self, request: http::Result<Request<Full<Bytes>>>) -> Answer {
+        let client = self.client.clone();
+        let ask = async move {
+            let answer = client.request(request?).await?;
+            let status = answer.status();
+            if !status.is_success() {
+                return Err(format!("Discord answered {status}").into());
+            }
+            let body = Limited::new(answer.into_body(), MAX_ANSWER)
+                .collect()
+                .await?;
+            Ok::<Value, BoxError>(serde_json::from_slice(&body.to_bytes())?)
+        };
+        Box::pin(async move {
+            match tokio::time::timeout(PATIENCE, ask).await {
+                Ok(answer) => answer.map_err(|error| PluginError(error.to_string())),
+                Err(_) => Err(PluginError("Discord did not answer in time".to_owned())),
+            }
+        })
+    }
+
+    /// Returns whether there is any.
+    fn tell(&self, what: &Told) -> bool {
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|broken| broken.into_inner());
+        connections.retain(|connection| connection.send(what.clone()).is_ok());
+        !connections.is_empty()
+    }
+
+    pub fn join(&self, connection: mpsc::UnboundedSender<Told>) {
         self.connections
             .lock()
             .unwrap_or_else(|broken| broken.into_inner())
@@ -357,22 +475,56 @@ impl Hub {
 
 impl EventInjector for Hub {
     fn inject(&self, event: &str, data: Value) -> Result<(), InjectError> {
-        let mut connections = self
-            .connections
-            .lock()
-            .unwrap_or_else(|broken| broken.into_inner());
-        connections.retain(|connection| {
-            connection
-                .send(DispatchEvent {
-                    name: event.to_owned(),
-                    data: data.clone(),
-                })
-                .is_ok()
-        });
-        if connections.is_empty() {
-            Err(InjectError::NotConnected)
-        } else {
+        let event = DispatchEvent {
+            name: event.to_owned(),
+            data,
+        };
+        if self.tell(&Told::Event(event)) {
             Ok(())
+        } else {
+            Err(InjectError::NotConnected)
         }
+    }
+
+    fn refresh_presence(&self) {
+        self.tell(&Told::Presence);
+    }
+
+    fn get(&self, path: &str) -> Answer {
+        self.ask(Request::get(format!("{API}{path}")).body(Full::default()))
+    }
+
+    fn external_asset(
+        &self,
+        application: &str,
+        link: &str,
+    ) -> BoxFuture<Result<String, PluginError>> {
+        #[derive(Deserialize)]
+        struct Asset {
+            external_asset_path: String,
+        }
+        let hub = self.this.upgrade();
+        let address = format!("{API}/applications/{application}/external-assets");
+        let body = json!({ "urls": [link] }).to_string();
+        Box::pin(async move {
+            let gone = || PluginError("pawcord is closing".to_owned());
+            let hub = hub.ok_or_else(gone)?;
+            let mut login = hub.login.subscribe();
+            let login = login.wait_for(Option::is_some).await;
+            let login = login.map_err(|_| gone())?.clone().ok_or_else(gone)?;
+            let mut request = Request::post(address)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::from(body));
+            if let Ok(request) = &mut request {
+                request.headers_mut().extend(login);
+            }
+            let answer = hub.ask(request).await?;
+            let assets: Vec<Asset> =
+                serde_json::from_value(answer).map_err(|error| PluginError(error.to_string()))?;
+            let asset = assets.into_iter().next();
+            asset
+                .map(|asset| asset.external_asset_path)
+                .ok_or_else(|| PluginError("Discord did not take it".to_owned()))
+        })
     }
 }

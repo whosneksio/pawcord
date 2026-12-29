@@ -1,14 +1,9 @@
 id = "local-commands"
 name = "Local Commands"
-version = "1.0.0"
+version = "2.0.0"
 author = "pawcord"
-description = "Commands such as .note and .remind, which nobody else sees."
+description = "Commands such as /note and /remind, which nobody else sees."
+permissions = ["inject_events"]
 
 [interests]
 requests = [{ method = "POST", path = "/channels/*/messages", body = true }]
-
-[settings.prefix]
-type = "string"
-label = "Prefix"
-description = "What a command starts with."
-default = "."

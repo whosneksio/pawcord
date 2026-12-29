@@ -11,10 +11,11 @@ async-trait.workspace = true
 http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+time = { workspace = true, features = ["local-offset"] }
 tracing.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 toml.workspace = true
 bytes.workspace = true
 

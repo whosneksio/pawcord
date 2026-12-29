@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
@@ -17,17 +18,22 @@ use pawcord_plugin_api::{BoxFuture, ClientOp, DEFER_LIMIT, DispatchEvent, Value}
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, Role, WebSocketConfig};
 
 use crate::BoxError;
 use crate::codec::{CodecError, Compression, StreamDecoder, StreamEncoder};
 use crate::http_flow::{Body, Flow, strip_hop_headers};
-use crate::registry::{Dispatched, Next, Registry};
+use crate::registry::{Dispatched, Next, Registry, Told};
 
 const IDENTIFY_READY: &str = "READY";
 const OP_DISPATCH: u64 = 0;
+const OP_IDENTIFY: u64 = 2;
+const OP_PRESENCE: u64 = 3;
 const OP_RESUME: u64 = 6;
+/// Discord takes five presence updates in 20 seconds. This leaves room for Phoenix's own.
+const PRESENCE_PAUSE: Duration = Duration::from_secs(5);
 /// Makes Phoenix log in anew instead of resuming.
 const INVALID_SESSION: &[u8] = br#"{"t":null,"s":null,"op":9,"d":false}"#;
 
@@ -164,6 +170,9 @@ async fn relay(
     let mut decoder = StreamDecoder::new(compression)?;
     let mut session = Session::new(registry.clone(), StreamEncoder::new(compression)?);
     let mut waiting: FuturesUnordered<BoxFuture<Finished>> = FuturesUnordered::new();
+    // When the presence goes out again, and the earliest time for the one after that.
+    let mut presence_at: Option<Instant> = None;
+    let mut next_presence = Instant::now();
 
     loop {
         tokio::select! {
@@ -201,7 +210,19 @@ async fn relay(
                 Some(_) => {}
                 None => return Ok(()),
             },
-            Some(event) = injected.recv() => session.place(event)?,
+            Some(told) = injected.recv() => match told {
+                Told::Event(event) => session.place(event)?,
+                Told::Presence => {
+                    presence_at.get_or_insert(next_presence.max(Instant::now()));
+                }
+            },
+            () = tokio::time::sleep_until(presence_at.unwrap_or(next_presence)), if presence_at.is_some() => {
+                presence_at = None;
+                next_presence = Instant::now() + PRESENCE_PAUSE;
+                if let Some(message) = presence_again(&registry) {
+                    discord.send(message).await?;
+                }
+            }
             Some(finished) = waiting.next() => session.finish(finished)?,
         }
         // Only now can Phoenix place an event of ours in its session.
@@ -251,6 +272,13 @@ fn from_phoenix(registry: &Registry, message: Message) -> ToDiscord {
         // A resumed session gets no READY, and without one the plugins would know nothing.
         return ToDiscord::Refuse;
     }
+    match (sent.op, sent.d) {
+        (OP_PRESENCE, Some(raw)) => {
+            registry.keep_presence(serde_json::from_str(raw.get()).ok());
+        }
+        (OP_IDENTIFY, raw) => registry.keep_presence(raw.and_then(first_presence)),
+        _ => {}
+    }
     if !registry.wants_client_op(sent.op) {
         return ToDiscord::Send(message);
     }
@@ -267,12 +295,41 @@ fn from_phoenix(registry: &Registry, message: Message) -> ToDiscord {
     match registry.client_op(&mut op) {
         None => ToDiscord::Drop,
         Some(false) => ToDiscord::Send(message),
-        Some(true) => ToDiscord::Send(Message::Text(
-            serde_json::json!({ "op": op.op, "d": op.data })
-                .to_string()
-                .into(),
-        )),
+        Some(true) => ToDiscord::Send(op_message(&op)),
     }
+}
+
+fn op_message(op: &ClientOp) -> Message {
+    let message = serde_json::json!({ "op": op.op, "d": op.data });
+    Message::Text(message.to_string().into())
+}
+
+/// The presence in a login. `None` if it leaves the status to Discord, which only a login may do.
+fn first_presence(login: &RawValue) -> Option<Value> {
+    #[derive(Deserialize)]
+    struct Login {
+        presence: Option<Value>,
+    }
+    let login: Login = serde_json::from_str(login.get()).ok()?;
+    login
+        .presence
+        .filter(|presence| presence["status"].as_str().is_some_and(|s| s != "unknown"))
+}
+
+/// The last presence that Phoenix sent, as the plugins would have it now.
+fn presence_again(registry: &Registry) -> Option<Message> {
+    let Some(data) = registry.presence() else {
+        tracing::info!(
+            "Phoenix has not said yet whether you are online: the change shows with its next presence update"
+        );
+        return None;
+    };
+    let mut op = ClientOp {
+        op: OP_PRESENCE,
+        data,
+    };
+    registry.client_op(&mut op)?;
+    Some(op_message(&op))
 }
 
 #[derive(Deserialize)]

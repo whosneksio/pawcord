@@ -7,6 +7,7 @@ use http::Method;
 use pawcord_plugin_api::{Interests, Route};
 use serde::Deserialize;
 
+use crate::commands::covers_messages;
 use crate::secrets;
 use crate::settings::Settings;
 
@@ -53,6 +54,10 @@ pub enum Permission {
     CurrentUser,
     /// Look up the names of channels, servers and users.
     Names,
+    /// Know who is in which voice channel.
+    Voice,
+    /// Know who is online, and with what.
+    Presence,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -135,6 +140,12 @@ impl Manifest {
 
     pub fn may(&self, permission: Permission) -> bool {
         self.permissions.contains(&permission)
+    }
+
+    /// Whether it is called for new messages with their text, which commands need.
+    pub fn sees_messages(&self) -> bool {
+        let mut wanted = self.interests.requests.iter();
+        wanted.any(|wanted| wanted.body && covers_messages(&wanted.route()))
     }
 
     pub fn interests(&self) -> Interests {

@@ -1,6 +1,7 @@
 //! The plugins that come with pawcord.
 #![forbid(unsafe_code)]
 
+mod custom_rpc;
 mod message_logger;
 mod no_track;
 mod phoenix_access;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 
 use pawcord_plugin_api::{Plugin, PluginConfig, catalog::PLUGINS};
 
+pub use custom_rpc::CustomRpc;
 pub use message_logger::{MessageLogger, SAVED_FILE};
 pub use no_track::NoTrack;
 pub use phoenix_access::PhoenixAccess;
@@ -53,12 +55,17 @@ fn message_logger(
     Ok(Arc::new(logger.with_vault(vault.cloned())))
 }
 
+fn custom_rpc(config: &PluginConfig, _: Option<&SharedVault>) -> Result<Arc<dyn Plugin>, String> {
+    Ok(Arc::new(CustomRpc::new(config)?))
+}
+
 /// How to make each of [`PLUGINS`], in the same order.
 const BUILD: [Build; PLUGINS.len()] = [
     build::<NoTrack>,
     build::<SilentTyping>,
     message_logger,
     build::<PhoenixAccess>,
+    custom_rpc,
 ];
 
 /// All plugins, each with whether it is on. A wrong setting or an unknown name is an error, not a silent

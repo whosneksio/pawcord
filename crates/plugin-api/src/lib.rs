@@ -117,10 +117,30 @@ pub enum InjectError {
     NotConnected,
 }
 
-/// Sends Phoenix events that Discord never sent.
+/// Sends Phoenix events that Discord never sent, and a few things to Discord.
 pub trait EventInjector: Send + Sync {
     /// Goes to every open gateway connection, in order with the real events.
     fn inject(&self, event: &str, data: Value) -> Result<(), InjectError>;
+
+    /// Has the last presence that Phoenix sent go to Discord again, soon and through all plugins, for one that
+    /// would now make something else of it. Does nothing if there was none.
+    fn refresh_presence(&self) {}
+
+    /// Asks Discord's API, without the user's login. The path has no version, as in [`ApiRequest`].
+    fn get(&self, _path: &str) -> BoxFuture<Result<Value, PluginError>> {
+        Box::pin(async { Err(PluginError("Discord can't be asked here".to_owned())) })
+    }
+
+    /// Has Discord take in the picture at this link, for an activity of this application. The answer is its path on
+    /// Discord's media proxy. Uses the user's login, as Phoenix does for games, and waits until there is one.
+    /// The caller never sees the login.
+    fn external_asset(
+        &self,
+        _application: &str,
+        _link: &str,
+    ) -> BoxFuture<Result<String, PluginError>> {
+        Box::pin(async { Err(PluginError("Discord can't be asked here".to_owned())) })
+    }
 }
 
 #[derive(Clone)]
@@ -144,6 +164,11 @@ pub trait Plugin: Send + Sync + 'static {
         Ok(())
     }
 
+    /// The settings file has changed, maybe not for this plugin. Its switch is set already.
+    async fn configure(&self, _config: &PluginConfig, _on: bool) -> Result<(), PluginError> {
+        Ok(())
+    }
+
     async fn on_request(&self, _request: &mut ApiRequest) -> HttpAction {
         HttpAction::Allow
     }
@@ -160,6 +185,11 @@ pub trait Plugin: Send + Sync + 'static {
 
     fn on_client_op(&self, _op: &mut ClientOp) -> GatewayAction {
         GatewayAction::Allow
+    }
+
+    /// The links to the pictures that it shows on the user's profile, for the page: the large one, then the small one.
+    fn pictures(&self) -> [Option<String>; 2] {
+        [None, None]
     }
 
     /// Forgets what it has kept, in memory and on disk. Only after the user has asked for it. May wait for the disk.

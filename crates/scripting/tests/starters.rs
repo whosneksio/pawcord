@@ -70,27 +70,28 @@ async fn silent_read() {
 async fn local_commands() {
     let bench = starter("local-commands", "").await;
     let plugin = &*bench.plugins[0];
+    // The reply, or none if the text goes out.
     let say = async |content: &str| {
         let body = json!({ "content": content, "nonce": "5" });
         let asked = request(Method::POST, "/channels/7/messages", &body);
-        answer(plugin, asked).await
+        answer(plugin, asked).await?;
+        let (_, reply) = bench.injected.0.lock().unwrap().pop().unwrap();
+        Some(reply["content"].as_str().unwrap().to_owned())
     };
     assert_eq!(say("hello").await, None);
-    assert_eq!(say("...").await, None);
-    assert_eq!(say(".toString").await, None);
-    assert_eq!(sent(plugin, ".shrug oh").await.unwrap(), r"oh ¯\\_(ツ)\_/¯");
-    let noted = say(".note buy tea").await.unwrap();
+    assert_eq!(say("/toString").await, None);
+    assert_eq!(sent(plugin, "/lenny oh").await.unwrap(), "oh ( ͡° ͜ʖ ͡°)");
+    assert_eq!(say("/note buy tea").await.unwrap(), "Noted as number 1.");
+    assert_eq!(say("/notes").await.unwrap(), "1. buy tea");
+    say("/unnote 1").await.unwrap();
+    assert_eq!(say("/notes").await.unwrap(), "There are no notes.");
     assert_eq!(
-        (&noted["nonce"], &noted["channel_id"]),
-        (&json!("5"), &json!("7"))
+        say("/link https://a.example/b?c=d%20e").await.unwrap(),
+        "a.example/b\nc = d e"
     );
-    assert_eq!(say(".notes").await.unwrap()["content"], "1. buy tea");
-    say(".unnote 1").await.unwrap();
-    assert_eq!(
-        say(".notes").await.unwrap()["content"],
-        "There are no notes."
-    );
-    say(".remind 1s stretch").await.unwrap();
+    let help = say("/pawcord").await.unwrap();
+    assert!(help.contains("/note: Keeps a text\n"), "{help}");
+    say("/remind 1s stretch").await.unwrap();
     bench
         .until(|bench| {
             Toast::take(&bench.folder.0)

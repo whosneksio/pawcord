@@ -257,7 +257,8 @@ impl Round {
                 "guilds": [{ "id": "4", "name": "Server", "channels": [
                     { "id": "7", "name": "general", "type": 0 },
                     { "id": "9", "name": "Voice", "type": 2 },
-                ] }],
+                ], "voice_states": [{ "user_id": "2", "channel_id": "9" }],
+                    "presences": [{ "user": { "id": "2" }, "status": "online", "activities": [] }] }],
             }),
         };
         for plugin in &self.plugins {
@@ -266,7 +267,7 @@ impl Round {
         let mut all = Vec::new();
         for step in &self.steps {
             let mut last = Outcome::Allow;
-            // The user's own is the last one. Before it is the one that keeps names, which changes nothing.
+            // The user's own is the last one. Before it are those that keep names and the like, which change nothing.
             for plugin in &self.plugins {
                 last = step.play(&**plugin).await;
             }

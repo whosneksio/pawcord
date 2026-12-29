@@ -1,7 +1,5 @@
 /// <reference path="../pawcord.d.ts" />
 
-const EPHEMERAL = 1 << 6;
-const DISCORD_EPOCH = 1420070400000;
 const UNITS = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 /** A timer can't wait longer. */
 const LONGEST = 20 * UNITS.d;
@@ -16,73 +14,74 @@ function arm(reminder) {
   }, reminder.at - Date.now());
 }
 
-// Text to show only here, or { send } for text that everyone gets.
-const COMMANDS = {
-  help: () => Object.keys(COMMANDS).map((name) => pawcord.settings.get("prefix") + name).join(", "),
-  shrug: (text) => ({ send: `${text} ¯\\\\_(ツ)\\_/¯`.trim() }),
-  note(text) {
-    if (!text) return "Write something behind it.";
-    pawcord.storage.set("notes", [...notes(), text]);
-    return `Noted as number ${notes().length}.`;
+export function onStart() {
+  reminders().forEach(arm);
+}
+
+// Nobody else sees a command or its reply, unless `run` returns allow() or modify(...).
+pawcord.commands.register({
+  name: "note",
+  description: "Keeps a text",
+  run({ args, reply }) {
+    if (!args) return reply("Write something behind it.");
+    pawcord.storage.set("notes", [...notes(), args]);
+    reply(`Noted as number ${notes().length}.`);
   },
-  notes: () => notes().map((note, i) => `${i + 1}. ${note}`).join("\n") || "There are no notes.",
-  unnote(text) {
-    const kept = notes().filter((_, i) => i + 1 !== Number(text));
-    if (kept.length === notes().length) return "There is no note with this number.";
+});
+
+pawcord.commands.register({
+  name: "notes",
+  description: "Shows what was kept",
+  run({ reply }) {
+    reply(notes().map((note, i) => `${i + 1}. ${note}`).join("\n") || "There are no notes.");
+  },
+});
+
+pawcord.commands.register({
+  name: "unnote",
+  description: "Forgets the note with this number",
+  run({ args, reply }) {
+    const kept = notes().filter((_, i) => i + 1 !== Number(args));
+    if (kept.length === notes().length) return reply("There is no note with this number.");
     pawcord.storage.set("notes", kept);
-    return "The note is gone.";
+    reply("The note is gone.");
   },
-  remind(text) {
-    const [, count, unit, what] = /^(\d+)([smhd])\s+(\S[^]*)$/.exec(text) ?? [];
-    if (!what) return "Like this: remind 10m tea. s, m, h and d are fine.";
-    const wait = count * UNITS[unit];
-    if (wait > LONGEST) return "20 days is the most.";
-    if (reminders().length >= 40) return "There are 40 reminders already.";
+});
+
+pawcord.commands.register({
+  name: "remind",
+  description: "Shows a text later, such as /remind 10m tea",
+  run({ args, reply }) {
+    const [, count, unit, what] = /^(\d+)([smhd])\s+(\S[^]*)$/.exec(args) ?? [];
+    if (!what) return reply("Like this: /remind 10m tea. s, m, h and d are fine.");
+    const wait = Number(count) * UNITS[unit];
+    if (wait > LONGEST) return reply("20 days is the most.");
+    if (reminders().length >= 40) return reply("There are 40 reminders already.");
     const last = pawcord.storage.get("last") ?? 0;
     const reminder = { id: last + 1, at: Date.now() + wait, text: what };
     pawcord.storage.set("last", reminder.id);
     pawcord.storage.set("reminders", [...reminders(), reminder]);
     arm(reminder);
-    return `A reminder comes in ${count}${unit}, or at the next start if pawcord is closed then.`;
+    reply(`A reminder comes in ${count}${unit}, or at the next start if pawcord is closed then.`);
   },
-};
+});
 
-export function onStart() {
-  reminders().forEach(arm);
-}
+pawcord.commands.register({
+  name: "link",
+  description: "Shows the parts of a link",
+  run({ args, reply }) {
+    const url = URL.parse(args);
+    if (!url) return reply("This is no link.");
+    const parts = [...url.searchParams].map(([name, value]) => `${name} = ${value}`);
+    reply([`${url.host}${url.pathname}`, ...parts].join("\n"));
+  },
+});
 
-/** Phoenix takes this for its own message having arrived, so it leaves the box and is not marked as failed. */
-function answer(req, content) {
-  const now = Date.now();
-  return respond(200, {
-    id: String(BigInt(now - DISCORD_EPOCH) << 22n),
-    channel_id: req.path.split("/")[2],
-    nonce: req.json.nonce,
-    type: 0,
-    flags: EPHEMERAL,
-    content: content.slice(0, 2000),
-    author: { id: "1", username: "pawcord", global_name: "pawcord", discriminator: "0000", avatar: null, bot: true },
-    timestamp: new Date(now).toISOString(),
-    edited_timestamp: null,
-    tts: false,
-    pinned: false,
-    mention_everyone: false,
-    mentions: [],
-    mention_roles: [],
-    attachments: [],
-    embeds: [],
-  });
-}
+pawcord.commands.register({
+  name: "lenny",
+  description: "Sends ( ͡° ͜ʖ ͡°) behind your text. Everyone sees it",
+  run: ({ args, req }) => modify({ json: { ...req.json, content: `${args} ( ͡° ͜ʖ ͡°)`.trim() } }),
+});
 
-/** @type {Pawcord.OnRequest} */
-export function onRequest(req) {
-  const content = req.json?.content;
-  const prefix = pawcord.settings.get("prefix");
-  if (typeof content !== "string" || !prefix || !content.startsWith(prefix)) return allow();
-  const [, name, text] = /^(\S*)\s*([^]*)$/.exec(content.slice(prefix.length));
-  // All others are text, such as "..." or a command of a bot.
-  if (!Object.hasOwn(COMMANDS, name)) return allow();
-  const result = COMMANDS[name](text.trim());
-  if (typeof result === "string") return answer(req, result);
-  return modify({ json: { ...req.json, content: result.send } });
-}
+// The commands of all plugins.
+pawcord.commands.enableHelp("pawcord");

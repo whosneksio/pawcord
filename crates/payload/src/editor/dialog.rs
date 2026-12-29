@@ -5,6 +5,10 @@
 //! functions: `dialog_tree` makes a tree of such an element, and `dialog_mount` makes an element for modals of that
 //! tree. The second one also gets the function for the messages that clicks send: [`message`].
 //!
+//! What a text can be typed into comes from [`form`]. Then the elements above are only some of those in the window.
+//!
+//! A click on "Edit" puts [`value`] in the place of all that, until the user is done with it.
+//!
 //! It needs the editor, whose functions it uses. Without this, the page shows the settings itself.
 
 use std::ffi::c_void;
@@ -17,10 +21,11 @@ use pawcord_scanner::{Fingerprint, PeImage, Tolerance};
 
 use super::{
     Build, Builder, Button, Close, Element, Entity, Handler, LOOK, Modal, ON_CLICK, ON_CLOSE,
-    PARTS as MODAL, Raw, RawString, Shared, Table, handler, options, table,
+    PARTS as MODAL, Raw, RawString, Shared, Table, form, handler, options, table, value,
 };
-use crate::page::{self, Text, allocate};
+use crate::page::{self, Next, Text, allocate};
 use crate::quick::{self, HERE, function};
+use crate::tabs::{Block, Content, Input, keep};
 
 pub const FEATURE: &str = "plugin settings in a window";
 
@@ -152,11 +157,124 @@ pub unsafe fn open(window: *mut c_void, app: *mut c_void) {
             return;
         }
         *LAYER.lock().unwrap_or_else(|e| e.into_inner()) = Some(layer);
+        value::leave();
+        form::collect(app);
+        GUARD.run(form::save_now);
+        form::fill(layer, window, app);
         let builder = Builder {
             kind: 0,
             handler: handler(0, &OWN_BUILD),
         };
         (parts.open)(&layer, &Text::new(KEY), &mut options(), &builder, app);
+    }
+}
+
+/// What is in the window, from the top. All is made before Phoenix's functions are called, as in [`Content`].
+enum Piece {
+    /// With the id of the element that they become.
+    Blocks(&'static str, Vec<Block>),
+    /// As `Blocks`, for a card whose pictures lie over it.
+    Card(&'static str, Block, [Option<&'static str>; 2]),
+    Inputs(Vec<Input>),
+}
+
+/// Parts of a page can't be next to text fields in one element, so each group of them gets its own.
+fn pieces(content: Content) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    for section in content.sections {
+        let mut open = false;
+        for block in section {
+            match (block, pieces.last_mut()) {
+                (Block::Inputs(inputs), _) => {
+                    pieces.push(Piece::Inputs(inputs));
+                    open = false;
+                }
+                (Block::Card(card), _) if card.pictures.iter().any(Option::is_some) => {
+                    let id = keep(&format!("{KEY}-{}", pieces.len()));
+                    let pictures = card.pictures;
+                    pieces.push(Piece::Card(id, Block::Card(card), pictures));
+                    open = false;
+                }
+                (block, Some(Piece::Blocks(_, blocks))) if open => blocks.push(block),
+                (block, _) => {
+                    let id = keep(&format!("{KEY}-{}", pieces.len()));
+                    pieces.push(Piece::Blocks(id, vec![block]));
+                    open = true;
+                }
+            }
+        }
+    }
+    pieces
+}
+
+impl Parts {
+    /// All that is in the window, as one element.
+    ///
+    /// # Safety
+    /// As [`build`].
+    unsafe fn body(
+        &self,
+        pieces: &[Piece],
+        window: *mut c_void,
+        app: *mut c_void,
+    ) -> Option<Element> {
+        // SAFETY: the caller's promise.
+        unsafe {
+            let Some(mut column) = form::Column::new() else {
+                let blocks: Vec<&[Block]> = pieces
+                    .iter()
+                    .filter_map(|piece| match piece {
+                        Piece::Blocks(_, blocks) => Some(&blocks[..]),
+                        Piece::Card(_, card, _) => Some(std::slice::from_ref(card)),
+                        Piece::Inputs(_) => None,
+                    })
+                    .collect();
+                return self.mounted(KEY, &blocks, window, app);
+            };
+            for piece in pieces {
+                match piece {
+                    Piece::Inputs(inputs) => column.add_inputs(inputs),
+                    Piece::Card(id, card, pictures) => {
+                        let card = std::slice::from_ref(card);
+                        if let Some(element) = self.mounted(id, &[card], window, app) {
+                            column.add_card(element, pictures);
+                        }
+                    }
+                    Piece::Blocks(id, blocks) => {
+                        if let Some(element) = self.mounted(id, &[blocks], window, app) {
+                            column.add(element);
+                        }
+                    }
+                }
+            }
+            Some(column.element())
+        }
+    }
+
+    /// # Safety
+    /// As [`build`].
+    unsafe fn mounted(
+        &self,
+        id: &'static str,
+        sections: &[&[Block]],
+        window: *mut c_void,
+        app: *mut c_void,
+    ) -> Option<Element> {
+        // SAFETY: the same calls as Phoenix's own. Each takes over what the one before it wrote.
+        unsafe {
+            let node = page::draw(sections, app)?;
+            let mut tree = Tree::empty();
+            (self.tree)(&mut tree, node);
+            let id = ElementId {
+                kind: ElementId::NAME,
+                name: Text::new(id),
+                rest: 0,
+            };
+            let Handler { shared, table } = handler(0, &MESSAGE);
+            let mut element = Element::empty();
+            (self.mount)(&mut element, &mut tree, &id, shared, table, window, app);
+            Some(element)
+        }
     }
 }
 
@@ -166,11 +284,27 @@ pub unsafe fn open(window: *mut c_void, app: *mut c_void) {
 /// Only Phoenix calls this, on its UI thread, with a place for the element.
 unsafe extern "C-unwind" fn build(
     out: *mut Element,
-    _: *const usize,
+    number: *const usize,
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut Element {
-    let known = GUARD.run(page::dialog_content).flatten();
+    if value::is_in_dialog() {
+        // SAFETY: the caller's own arguments.
+        return unsafe { value::build(out, number, window, app) };
+    }
+    // SAFETY: the caller's app, and nothing of Phoenix's is in use.
+    unsafe { form::collect(app) };
+    let known = GUARD
+        .run(|| {
+            let (title, about, mut content) = page::dialog_content()?;
+            for block in content.sections.iter_mut().flatten() {
+                if let Block::Inputs(inputs) = block {
+                    form::judge(inputs);
+                }
+            }
+            Some((title, about, pieces(content)))
+        })
+        .flatten();
     let (title, about) = match &known {
         Some((title, about, _)) => (*title, *about),
         None => (page::TITLE, "This plugin is not there any more."),
@@ -187,19 +321,9 @@ unsafe extern "C-unwind" fn build(
         plain.set(ON_CLOSE, handler(0, &CLOSE));
         let mut titled = Modal::empty();
         (modals.subtitle)(&mut titled, &mut plain, &RawString::of(about));
-        if let Some((.., content)) = &known
-            && let Some(node) = page::draw(content, app)
+        if let Some((.., pieces)) = &known
+            && let Some(element) = parts.body(pieces, window, app)
         {
-            let mut tree = Tree::empty();
-            (parts.tree)(&mut tree, node);
-            let id = ElementId {
-                kind: ElementId::NAME,
-                name: Text::new(KEY),
-                rest: 0,
-            };
-            let Handler { shared, table } = handler(0, &MESSAGE);
-            let mut element = Element::empty();
-            (parts.mount)(&mut element, &mut tree, &id, shared, table, window, app);
             // Phoenix frees the list with the modal.
             let size = size_of::<Element>();
             let list = allocate(size, ELEMENT_ALIGN).cast::<u8>();
@@ -221,14 +345,27 @@ unsafe extern "C-unwind" fn build(
 unsafe extern "C-unwind" fn message(
     _: *const usize,
     sent: *const Sent,
-    _: *mut c_void,
+    window: *mut c_void,
     app: *mut c_void,
 ) {
     // SAFETY: the caller's promise. All of our elements send one byte.
     let number = unsafe { (*sent).shared.add(SENT_VALUE).read() };
-    GUARD.run(|| page::dialog_click(number));
-    // SAFETY: Phoenix's app, on its thread. The page has the same switches, so it is drawn again too.
-    unsafe { quick::redraw(app) };
+    // SAFETY: Phoenix's app, on its thread.
+    unsafe { form::collect(app) };
+    let next = GUARD.run(|| {
+        form::save_now();
+        page::dialog_click(number)
+    });
+    let layer = *LAYER.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: as above, with the window of the click. The page has the same switches, so it is drawn again too.
+    unsafe {
+        match (next.flatten(), layer) {
+            (Some(Next::Fields), Some(layer)) => form::fill(layer, window, app),
+            (Some(Next::Value(place)), _) => value::open(window, app, place, true),
+            _ => {}
+        }
+        quick::redraw(app);
+    }
 }
 
 /// # Safety
@@ -253,6 +390,9 @@ unsafe extern "C-unwind" fn closed(_: *const usize, _: *mut c_void, app: *mut c_
 /// # Safety
 /// Only on Phoenix's UI thread, with its app.
 unsafe fn close(app: *mut c_void) {
+    // SAFETY: passed on.
+    unsafe { form::collect(app) };
+    GUARD.run(form::save_now);
     let layer = *LAYER.lock().unwrap_or_else(|e| e.into_inner());
     if let (Some(parts), Some(layer)) = (MODAL.get(), layer) {
         // SAFETY: the caller's promise. A window that is gone is no problem for a weak handle.

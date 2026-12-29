@@ -17,13 +17,13 @@ use pawcord_launcher::process::{
 };
 use pawcord_launcher::safe_mode::{News, POLL, Pulse, Watchdog};
 use pawcord_launcher::{config, console, dev, install, page, store};
-use pawcord_plugin_api::Plugin;
 use pawcord_plugin_api::bridge::{Mode, Settings};
 use pawcord_plugin_api::catalog::PLUGINS;
 use pawcord_plugin_api::native::{NativeReport, NativeStatus};
 use pawcord_plugin_api::page::{Action, STATE_FILE, replace};
 use pawcord_plugin_api::theme::CONFIG_FILE;
 use pawcord_plugin_api::toast::{self, Level, Toast};
+use pawcord_plugin_api::{Plugin, PluginConfig};
 use pawcord_proxy::{Proxy, Switches, Upstream};
 use pawcord_scripting::replay::{REPLAY_FILE, Recorder};
 use pawcord_scripting::{LOG_TARGET, Status, UserPlugins};
@@ -274,7 +274,12 @@ async fn run(options: Options) -> Result<()> {
     let started = started?;
     tracing::info!("Phoenix runs with pawcord. Closing this window closes Phoenix too.");
 
-    tokio::spawn(follow(config_file, switches.clone(), level));
+    tokio::spawn(follow(
+        config_file,
+        switches.clone(),
+        built_in.clone(),
+        level,
+    ));
     let (restart, restarts) = mpsc::channel(1);
     let folder = client.settings.state.clone();
     let mine = Mine {
@@ -570,7 +575,7 @@ async fn serve_page(
                 tracing::warn!(?action, "a button of the page did not work: {error:#}");
             }
         }
-        let now = page::state(plugins);
+        let now = page::state(plugins, &built_in);
         if last.as_ref() != Some(&now) {
             let written = serde_json::to_vec(&now)
                 .map_err(std::io::Error::from)
@@ -584,8 +589,15 @@ async fn serve_page(
     }
 }
 
-/// Turns plugins on and off when the settings file says so, be it from the page in Phoenix or by hand.
-async fn follow(file: PathBuf, switches: Switches, level: LogLevel) {
+/// Turns plugins on and off and gives the built-in ones their settings when the settings file says so, be it from
+/// the page in Phoenix or by hand.
+async fn follow(
+    file: PathBuf,
+    switches: Switches,
+    built_in: Vec<Arc<dyn Plugin>>,
+    level: LogLevel,
+) {
+    let default = PluginConfig::default();
     let mut last = None;
     loop {
         // Its time alone could stay the same over two quick changes.
@@ -594,16 +606,23 @@ async fn follow(file: PathBuf, switches: Switches, level: LogLevel) {
             match config::load(&file).and_then(|config| {
                 let plugins =
                     pawcord_builtin::all(&config.plugins, None).map_err(|error| anyhow!(error))?;
-                Ok((plugins, config.general.debug))
+                Ok((plugins, config))
             }) {
-                Ok((plugins, debug)) => {
+                Ok((plugins, config)) => {
                     if let Some(level) = &level {
-                        let _ = level.reload(filter(debug));
+                        let _ = level.reload(filter(config.general.debug));
                     }
                     for (plugin, on) in plugins {
                         if switches.set(plugin.name(), on) {
                             let state = if on { "on" } else { "off" };
                             tracing::info!(plugin = plugin.name(), "turned {state}");
+                        }
+                        let own = config.plugins.get(plugin.name()).unwrap_or(&default);
+                        let running = built_in.iter().find(|p| p.name() == plugin.name());
+                        if let Some(running) = running
+                            && let Err(error) = running.configure(own, on).await
+                        {
+                            tracing::warn!(plugin = plugin.name(), %error, "keeps its settings");
                         }
                     }
                 }

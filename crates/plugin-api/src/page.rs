@@ -27,6 +27,8 @@ pub struct PageState {
     pub plugins: Vec<UserPluginInfo>,
     /// Those left out because of their manifest.
     pub broken: Vec<BrokenPlugin>,
+    /// Links to those of CustomRPC, see [`crate::Plugin::pictures`].
+    pub pictures: [Option<String>; 2],
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]

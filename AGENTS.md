@@ -17,7 +17,7 @@ Phoenix's files and Windows' certificate store are never changed.
 | `cert` | Local CA, limited to Discord's domains by name constraints, and its leaf certificates |
 | `plugin-api` | `Plugin` trait, and everything launcher and payload agree on: hosts, bridge, page IPC, toasts, catalog, theme, Quick CSS parser |
 | `proxy` | HTTPS and gateway WebSocket proxy, recompression, plugin registry |
-| `builtin` | Built-in plugins: NoTrack, SilentTyping, MessageLogger, PhoenixAccess |
+| `builtin` | Built-in plugins: NoTrack, SilentTyping, MessageLogger, PhoenixAccess, CustomRPC |
 | `scripting` | JavaScript plugins on QuickJS: manifest, sandbox, redaction, storage, fetch, hot reload |
 | `scanner` | PE image reader; finds functions by fingerprint, pattern, text, call site or, if they changed a little, shape |
 | `hooks` | IAT and inline (MinHook) hooks, `ResolutionPlan`, `OffsetCache`, `HookGuard`, injector |
@@ -64,6 +64,10 @@ Run from the workspace root.
 **Network**
 - `hosts.rs` is the only list of routed hosts, used by both sides. Voice and the updater are left out on purpose.
 - `tls.rs` forgives only an unknown root and missing revocation data, only for our exact CA and routed hosts.
+- `Hub` keeps the headers of Phoenix's last login in memory for one request only: `external_asset`, for the links to
+  pictures of `CustomRPC`. No plugin gets to see them. Don't offer it to scripts.
+- `CustomRPC` adds to Phoenix's own login (op 2) and presence (op 3). `Registry` keeps the last op 3 as it was before the
+  plugins; `EventInjector::refresh_presence` sends it through them again, at most every 5 s.
 - Plugins get only what `Interests` names. `on_dispatch` blocks the gateway; anything that waits uses `Defer`.
 - The gateway handshake needs its header case preserved, and each direction is one continuous compressed stream.
 
@@ -74,7 +78,11 @@ Run from the workspace root.
   moved one is refused. New data for scripts must go through it.
 - Timers live on the script's thread (`Worker::work`); the functions stay in `prelude.js`. A call that waits goes before
   the next timer.
-- `names.rs` is one hidden plugin in front of the user's, there only if a manifest has the permission `names`.
+- `names.rs` is one hidden plugin in front of the user's, there only if a manifest has the permission `names`. `states.rs`
+  is another, for `voice` and `presence`. It takes fields out one by one: activities and voice states have secrets.
+- `commands.rs` knows which script has which command. A script lets go of them in `Engine::stop`, not when it is turned off
+  after mistakes: `on_request` then drops a command, since sent as text it could give something away.
+- `prelude.js` has `URL` and the like. Compare changes with Node's. Debug builds allow only 14 calls in each other there.
 - `replay.rs` is for `pawcord dev` and `--record`. A recording is always redacted, also for unsafe plugins.
 - `keep_numbers` restores integers that JavaScript rounded, such as snowflakes.
 - Settings come from the manifest and from `defineSettings` in the script; for the same key the manifest counts. A
@@ -99,7 +107,7 @@ Run from the workspace root.
 - All selectors count the same, so the last rule wins. Dark, Darker and Midnight are `.theme-dark`. The media query
   follows Discord's theme, not that of Windows.
 - After a mistake, the last good colours stay. `[theme] quick_css` needs no restart: compare `Theme::before_start`.
-- Without the editor's functions, only the button "Edit Quick CSS" is gone; the file is still followed.
+- Without the editor's functions, the button "Edit Quick CSS" is gone and settings of plugins open `config.toml`; the file is still followed.
 
 **Toasts** (`plugin-api/src/toast.rs`, `payload/src/toasts.rs`)
 - `Toast::tidy` is the only place with limits on text and time; both sides use it. The file stops at 32 KB.
@@ -112,7 +120,7 @@ All in `%LocalAppData%\pawcord`, or the folder given with `--data`.
 | File | Written by | Purpose |
 |---|---|---|
 | `config.toml` | launcher (template), page, user | All settings |
-| `page-state.json` | launcher | User plugins, their problems, and their settings with values, for the page |
+| `page-state.json` | launcher | User plugins, their problems, their settings with values, and links to the pictures of CustomRPC, for the page |
 | `page-requests.txt` | payload | One `Action` word per line; launcher polls every 200 ms |
 | `quick.css` | user, editor in Phoenix, launcher (template) | The user's own colours; payload looks at it every 250 ms |
 | `native-report.json` | payload | What was hooked, once per start; launcher takes it |
@@ -134,7 +142,9 @@ All in `%LocalAppData%\pawcord`, or the folder given with `--data`.
 - Unknown keys are errors at the top level and in `[general]`. `TEMPLATE` in `launcher/src/config.rs` must match
   the defaults; a test checks it.
 - Three readers: `launcher/src/config.rs`, `scripting/src/lib.rs`, and the payload (`switches.rs`, `theme.rs`, `quick.rs`).
-- Plugin switches, `debug` and `quick_css` apply live. Other theme settings and PhoenixAccess need a Phoenix restart.
+- Built-in settings for the page are in `plugin-api/src/catalog.rs`; a test compares them with the plugin's own.
+  `Plugin::configure` gets each change of the file, and only `CustomRPC` uses it.
+- Plugin switches, `debug`, `quick_css` and the settings of `CustomRPC` apply live. Other theme settings and PhoenixAccess need a Phoenix restart.
 - The page edits it with `toml_edit`, so the user's comments and layout survive.
 
 ## Read when relevant

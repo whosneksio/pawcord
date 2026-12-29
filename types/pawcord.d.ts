@@ -144,6 +144,65 @@ declare namespace Pawcord {
     readonly bot: boolean;
   }
 
+  interface VoiceState {
+    readonly userId: string;
+    readonly channelId: string;
+    /** `null` in a call. */
+    readonly guildId: string | null;
+    readonly selfMute: boolean;
+    readonly selfDeaf: boolean;
+    /** By a moderator. */
+    readonly serverMute: boolean;
+    readonly serverDeaf: boolean;
+    /** Only listens, on a stage. */
+    readonly suppressed: boolean;
+    readonly video: boolean;
+    readonly streaming: boolean;
+  }
+
+  interface Activity {
+    /** Discord's number: 0 playing, 1 streaming, 2 listening, 3 watching, 4 a status of the user's own, 5 competing. */
+    readonly type: number;
+    readonly name: string;
+    readonly details: string | null;
+    /** For type 4, this is the text. */
+    readonly state: string | null;
+  }
+
+  interface Presence {
+    readonly userId: string;
+    readonly status: "online" | "idle" | "dnd" | "offline";
+    /** 8 at most. */
+    readonly activities: readonly Activity[];
+  }
+
+  interface CommandContext {
+    /** Without the `/`, in small letters. */
+    readonly name: string;
+    /** Everything behind the name, trimmed. */
+    readonly args: string;
+    readonly channelId: string;
+    /** The request with which Phoenix wanted to send the command. */
+    readonly req: ApiRequest;
+    /**
+     * Shows a text that only this user sees: as a message in the channel with the permission `inject_events`, or
+     * else, or if that is not possible, as a toast. Works later too. `false` if it could not be shown.
+     */
+    reply(text: unknown): boolean;
+  }
+
+  interface Command {
+    /** 1 to 32 of a-z, 0-9, `-` and `_`. */
+    name: string;
+    /** For the list of `enableHelp`. Cut after 100 characters. */
+    description?: string;
+    /**
+     * Same limits as `OnRequest`. The command is never sent, also if this fails, unless it returns `allow()` or
+     * `modify(...)`.
+     */
+    run(ctx: CommandContext): unknown;
+  }
+
   interface SettingText {
     /** The name on the plugin's page. */
     readonly label: string;
@@ -204,7 +263,7 @@ declare namespace Pawcord {
     };
     readonly http: {
       /** Only over HTTPS, only to `allowed_hosts`. Redirects are not followed. */
-      fetch(url: string, options?: FetchOptions): Promise<FetchResponse>;
+      fetch(url: string | URL, options?: FetchOptions): Promise<FetchResponse>;
     };
     readonly ui: {
       /**
@@ -221,6 +280,25 @@ declare namespace Pawcord {
       channel(id: string): Channel | null;
       guild(id: string): Guild | null;
       user(id: string): User | null;
+      /** These two need the permission `voice`. `null` if the user is in no voice channel that Phoenix knows of. */
+      voiceState(userId: string): VoiceState | null;
+      /** The ids of those in the channel. */
+      voiceChannelUsers(channelId: string): string[];
+      /** Needs the permission `presence`. `null` if Discord has not told Phoenix anything about the user. */
+      presence(userId: string): Presence | null;
+    };
+    /** These need the interest `requests = [{ method = "POST", path = "/channels/*\/messages", body = true }]`. */
+    readonly commands: {
+      /**
+       * Runs a function for messages that are `/<name> ...`. `onRequest` is not called for them, and does not have to
+       * be exported. Throws if this or another plugin has a command of the same name.
+       */
+      register(command: Command): void;
+      /**
+       * Adds a command that lists the commands of all plugins, `/pawcord` if no name is given. `false` if another
+       * plugin has the same list already.
+       */
+      enableHelp(name?: string): boolean;
     };
     /**
      * To pawcord's window and `pawcord.log`, with the plugin's id. Objects are written as JSON. Colours such
@@ -238,6 +316,55 @@ declare namespace Pawcord {
 }
 
 declare const pawcord: Pawcord.Api;
+
+// As in a browser. An editor that knows those of a browser takes them instead.
+interface URLSearchParams {
+  readonly size: number;
+  append(name: string, value: string): void;
+  delete(name: string, value?: string): void;
+  get(name: string): string | null;
+  getAll(name: string): string[];
+  has(name: string, value?: string): boolean;
+  set(name: string, value: string): void;
+  sort(): void;
+  forEach(run: (value: string, name: string, all: URLSearchParams) => void, self?: any): void;
+  entries(): IterableIterator<[string, string]>;
+  keys(): IterableIterator<string>;
+  values(): IterableIterator<string>;
+  [Symbol.iterator](): IterableIterator<[string, string]>;
+  toString(): string;
+}
+interface URL {
+  href: string;
+  readonly origin: string;
+  protocol: string;
+  username: string;
+  password: string;
+  host: string;
+  hostname: string;
+  port: string;
+  pathname: string;
+  search: string;
+  readonly searchParams: URLSearchParams;
+  hash: string;
+  toString(): string;
+  toJSON(): string;
+}
+declare var URLSearchParams: typeof globalThis extends { onmessage: any; URLSearchParams: infer Known } ? Known : {
+  prototype: URLSearchParams;
+  new (init?: string | Iterable<readonly [string, string]> | Record<string, string>): URLSearchParams;
+};
+declare var URL: typeof globalThis extends { onmessage: any; URL: infer Known } ? Known : {
+  prototype: URL;
+  new (url: string | URL, base?: string | URL): URL;
+  canParse(url: string | URL, base?: string | URL): boolean;
+  /** `null` instead of an error. */
+  parse(url: string | URL, base?: string | URL): URL | null;
+};
+/** Base64 to a text with one character for each byte. */
+declare function atob(data: string): string;
+/** Throws for characters after U+00FF. */
+declare function btoa(data: string): string;
 
 /**
  * Declares settings in the script instead of the manifest. Call it once, outside of functions, before the first

@@ -11,6 +11,7 @@ Plugins and themes for **Discord Phoenix** (Discord's native `gpui` Windows clie
 - **SilentTyping**: suppresses outgoing typing indicators.
 - **MessageLogger**: keeps deleted messages in red and tracks edits, also after a restart.
 - **PhoenixAccess**: spoofs the Phoenix feature flag (off by default; requires Phoenix restart).
+- **CustomRPC**: shows an activity of your own on your profile, with timer, party, pictures and buttons (off by default).
 - **Themes**: dark theme recolouring in `.rdata` (`black`, `moss`, `plum`, `abyss`, `ember`, tint, accent, per-colour overrides).
 - **Quick CSS**: your own colours in `quick.css`, applied live in dark and light themes, with an editor inside Phoenix.
 - **Settings UI**: injected pawcord section inside Phoenix's settings (General, Plugins, Themes, Backup & Diagnostics).
@@ -56,7 +57,30 @@ preset = "plum"        # black, moss, plum, abyss, ember
 accent = "#ff7a59"
 ```
 
-Plugin switches, `debug` and `quick_css` apply live; other theme settings and `PhoenixAccess` require a Phoenix restart.
+Plugin switches, `debug`, `quick_css` and the settings of `CustomRPC` apply live; other theme settings and `PhoenixAccess` require a Phoenix restart.
+
+### CustomRPC
+
+```toml
+[plugins.CustomRPC]
+enabled = true
+type = "playing"               # playing, streaming, listening, watching, competing
+name = "Trolley Surfer"        # required
+details = "Tryharding"
+state = "In a party"
+party_size = 1
+party_max = 99999999
+timer = "now"                  # none, now, clock (time of day), custom (start and end, ms since 1970)
+application_id = "1108588077900898414"
+large_image = "lastfm-large"   # name of an asset of that application, or a link
+button1_text = "Click dis"
+button1_url = "https://example.com"
+```
+
+- Also: `details_url`, `state_url`, `stream_url`, `large_text`, `large_url`, `small_image`, `small_text`, `small_url`, `button2_text`, `button2_url`. The gear of CustomRPC under **Plugins** opens a window with all of them and a preview.
+- Pictures are links, or assets that you upload to an application of your own at [discord.com/developers](https://discord.com/developers/applications). Both need its `application_id`. For a link, pawcord asks Discord with your login to take the picture in, as Discord itself does for games. The login goes nowhere else and is not saved. The preview shows them while the plugin is on.
+- Changes reach Discord within 5 seconds, once Phoenix has said whether you are online. Otherwise they come with its next presence update.
+- If nothing shows, look into `pawcord.log`, and whether Discord shares your activity (Activity Privacy).
 
 ### Quick CSS
 
@@ -145,9 +169,11 @@ Phoenix's binaries on disk and the Windows certificate store are never modified.
 | `pawcord.ui.toast` | 🚧 | Queued via `toasts.jsonl` (polled 250 ms, 32 KB cap, 5 / 10 s rate limit) |
 | Timers | ✅ | `setTimeout`, `setInterval`; 50 at once, from 50 ms |
 | Names of channels, servers, users | ✅ | `pawcord.state`, permission `names` |
+| Voice states and presences | ✅ | `pawcord.state`, permissions `voice` and `presence`; 10,000 of each |
+| Local slash commands | ✅ | `pawcord.commands`; never sent to Discord unless the command says so |
 | Dev mode | ✅ | `pawcord.exe dev <folder>` plays recorded or made-up events; `--record <folder>` makes a recording |
-| Web APIs / Imports | ❌ | No `URL`, `crypto`, `Intl`, `WebAssembly`, or module imports |
-| Custom plugin UI | ❌ | Settings UI supports toggles, numbers, and choices; text values edited in `config.toml` |
+| Web APIs / Imports | 🚧 | `URL`, `URLSearchParams`, `atob`, `btoa`; no `crypto`, `Intl`, `WebAssembly`, or module imports |
+| Custom plugin UI | ❌ | Settings UI supports text fields, toggles, numbers, choices, colours, lists, and long texts |
 | Install from Git | ✅ | `pawcord.exe install <url>`; pinned to one commit, asks first |
 | Plugin browser / store | ❌ | By hand in `%LocalAppData%\pawcord\plugins\`, or with `install` |
 
@@ -216,7 +242,7 @@ Restart `pawcord.exe` and enable it under Plugins in Phoenix's settings.
 | [`launcher`](crates/launcher) | `pawcord.exe`: config, DPAPI CA storage, process injection, Safe Mode, console, page IPC |
 | [`payload`](crates/payload) | `pawcord_payload.dll`: IAT hooks, respawn, `.rdata` theming, native inline hooks |
 | [`proxy`](crates/proxy) | HTTPS + gateway WebSocket proxy, recompression, plugin registry |
-| [`builtin`](crates/builtin) | Built-in Rust plugins (`NoTrack`, `SilentTyping`, `MessageLogger`, `PhoenixAccess`) |
+| [`builtin`](crates/builtin) | Built-in Rust plugins (`NoTrack`, `SilentTyping`, `MessageLogger`, `PhoenixAccess`, `CustomRPC`) |
 | [`scripting`](crates/scripting) | QuickJS runtime, manifest, sandbox, redaction, storage, `fetch`, hot reload |
 | [`plugin-api`](crates/plugin-api) | Shared `Plugin` trait, `hosts`, bridge, page IPC, toasts, catalog, theme |
 | [`hooks`](crates/hooks) | IAT/MinHook inline hooks, `ResolutionPlan`, `OffsetCache`, `HookGuard`, injector |

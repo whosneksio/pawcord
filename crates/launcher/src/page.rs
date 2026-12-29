@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 
 use crate::config;
 
-pub fn state(plugins: &UserPlugins) -> PageState {
+pub fn state(plugins: &UserPlugins, built_in: &[Arc<dyn Plugin>]) -> PageState {
     let info = |(id, manifest, status): (&str, Arc<Manifest>, _)| {
         let needs_unsafe_approval = matches!(status, Status::Blocked(_));
         let (settings, more) = plugins.settings(id);
@@ -44,6 +44,11 @@ pub fn state(plugins: &UserPlugins) -> PageState {
     PageState {
         plugins: plugins.list().map(info).collect(),
         broken: plugins.broken().iter().map(broken).collect(),
+        pictures: built_in
+            .iter()
+            .map(|plugin| plugin.pictures())
+            .find(|pictures| pictures.iter().any(Option::is_some))
+            .unwrap_or_default(),
     }
 }
 
@@ -105,7 +110,7 @@ pub fn reloaded(found: &Reloaded, failed: usize) -> Toast {
         says.push(format!("Left out: {}.", found.broken));
     }
     if found.needs_login {
-        says.push("Restart Discord for names and your user id.".to_owned());
+        says.push("Restart Discord for names, voice and your user id.".to_owned());
     }
     let level = if failed + found.broken > 0 {
         Level::Warn
@@ -204,8 +209,7 @@ mod tests {
         (found.all, found.broken, found.needs_login) = (3, 1, true);
         let toast = reloaded(&found, 2);
         assert_eq!(toast.level, Level::Warn);
-        let says =
-            "3 plugins. Not running: 2. Left out: 1. Restart Discord for names and your user id.";
+        let says = "3 plugins. Not running: 2. Left out: 1. Restart Discord for names, voice and your user id.";
         assert_eq!(toast.body.unwrap(), says);
     }
 
@@ -229,7 +233,10 @@ mod tests {
         std::fs::create_dir_all(data.join("plugins").join("bad")).unwrap();
         let manifest = "id = 'good'\nname = 'Good'\nversion = '1.2'\nauthor = 'me'\ndescription = 'does good'\nunsafe = true\n";
         std::fs::write(good.join("manifest.toml"), manifest).unwrap();
-        let state = state(&pawcord_scripting::load(&data, &Default::default(), false));
+        let state = state(
+            &pawcord_scripting::load(&data, &Default::default(), false),
+            &[],
+        );
         std::fs::remove_dir_all(&data).unwrap();
         assert_eq!(state.plugins.len(), 1);
         assert_eq!(state.plugins[0].name, "Good");
@@ -272,7 +279,7 @@ mod tests {
             injector: std::sync::Arc::new(Nowhere),
         };
         runtime.block_on(started[0].start(context)).unwrap();
-        let state = serde_json::to_value(state(&plugins)).unwrap();
+        let state = serde_json::to_value(state(&plugins, &[])).unwrap();
         drop(plugins);
         std::fs::remove_dir_all(&data).unwrap();
         let raw = &state["plugins"][0];

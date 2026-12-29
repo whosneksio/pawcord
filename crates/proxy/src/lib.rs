@@ -66,7 +66,7 @@ impl Proxy {
         plugins: Vec<Arc<dyn Plugin>>,
         upstream: Upstream,
     ) -> io::Result<Self> {
-        let registry = Arc::new(Registry::new(plugins));
+        let registry = Arc::new(Registry::new(plugins, &upstream));
         Ok(Self {
             listener: TcpListener::bind(address).await?,
             acceptor: TlsAcceptor::from(tls::server_config(authority).map_err(io::Error::other)?),

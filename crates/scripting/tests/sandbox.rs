@@ -337,18 +337,24 @@ async fn endless_scripts_are_stopped() {
         "export const onDispatch = () => { /^(a+)+$/.test('a'.repeat(40) + 'b'); };",
     ] {
         let bench = Bench::one(EVENTS, script).await;
-        for _ in 0..3 {
+        for timeouts in 1..=3 {
             assert_eq!(bench.status("t"), Status::Running, "{script}");
-            let start = Instant::now();
-            let (action, data) = dispatch(&*bench.plugins[0]);
-            assert!(matches!(action, GatewayAction::Allow));
-            assert_eq!(data, json!({ "n": 1 }));
-            // The limit is 25 ms; a busy PC may add some.
-            assert!(
-                start.elapsed() < Duration::from_millis(200),
-                "{:?}",
-                start.elapsed()
-            );
+            // While a script is slow to stop, calls are skipped, and don't count.
+            bench
+                .until(|bench| {
+                    let start = Instant::now();
+                    let (action, data) = dispatch(&*bench.plugins[0]);
+                    // The limit is 25 ms; a busy PC may add some.
+                    assert!(
+                        start.elapsed() < Duration::from_millis(200),
+                        "{:?}",
+                        start.elapsed()
+                    );
+                    assert!(matches!(action, GatewayAction::Allow));
+                    assert_eq!(data, json!({ "n": 1 }));
+                    bench.handle.mistakes("t") == timeouts
+                })
+                .await;
         }
         assert!(bench.failure().contains("too many mistakes"), "{script}");
     }

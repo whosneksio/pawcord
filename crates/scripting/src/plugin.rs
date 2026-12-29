@@ -20,12 +20,14 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, json};
 
+use crate::commands::{self, Claims, SharedCommands};
 use crate::engine::{Engine, Host, lock};
 use crate::fetch::Fetcher;
 use crate::manifest::{ALLOW_UNSAFE, Manifest, Permission};
 use crate::names::SharedNames;
 use crate::secrets::{self, Taken};
 use crate::settings::{Declared, Settings, value_of};
+use crate::states::SharedStates;
 use crate::storage::Storage;
 use crate::{LARGEST, SharedFetcher};
 
@@ -92,6 +94,8 @@ pub struct Places {
 pub struct Shared {
     pub fetcher: SharedFetcher,
     pub names: SharedNames,
+    pub states: SharedStates,
+    pub commands: SharedCommands,
     /// The id of the user, once a plugin that may know it has seen a READY.
     pub user: Arc<Mutex<Option<String>>>,
     /// Whether none of them may run.
@@ -469,10 +473,13 @@ impl UserPlugin {
         }
         let source = read(&self.folder, &manifest.entry)?;
         let added = |what| manifest.may(what) != self.registered.may(what);
-        if manifest.interests != self.registered.interests
-            || added(Permission::CurrentUser)
-            || added(Permission::Names)
-        {
+        let from_login = [
+            Permission::CurrentUser,
+            Permission::Names,
+            Permission::Voice,
+            Permission::Presence,
+        ];
+        if manifest.interests != self.registered.interests || from_login.into_iter().any(added) {
             tracing::warn!(
                 plugin = self.id,
                 "the manifest asks for other requests or events: choose Reload Plugins in pawcord's settings for the new ones"
@@ -489,6 +496,8 @@ impl UserPlugin {
             injector: injector.clone(),
             user: self.shared.user.clone(),
             names: self.shared.names.clone(),
+            states: self.shared.states.clone(),
+            commands: Claims::new(self.shared.commands.clone(), self.id),
             fetcher,
             tokio: tokio.clone(),
         };
@@ -791,11 +800,19 @@ impl Plugin for UserPlugin {
             .flatten();
         let mut seen = body.clone().unwrap_or_default();
         let taken = running.redact(&mut seen);
+        // What goes wrong is no reason to show everyone a command that was meant for this PC.
+        let is_command = commands::is_message(&request.method, &request.path)
+            && running.engine.has_command(&seen);
+        let otherwise = if is_command {
+            HttpAction::Drop
+        } else {
+            HttpAction::Allow
+        };
         let Some(args) = small_json(&[open_request(request, &seen, running.is_unsafe)]) else {
-            return HttpAction::Allow;
+            return otherwise;
         };
         let Some(result) = running.engine.call(HOOK, args).await else {
-            return HttpAction::Allow;
+            return otherwise;
         };
         let result = action(&result).and_then(|action| match action {
             Action::Allow => Ok(HttpAction::Allow),
@@ -809,10 +826,7 @@ impl Plugin for UserPlugin {
                 headers,
             } => respond(status, body, headers),
         });
-        running
-            .engine
-            .settle(HOOK, result)
-            .unwrap_or(HttpAction::Allow)
+        running.engine.settle(HOOK, result).unwrap_or(otherwise)
     }
 
     async fn on_response(&self, request: &ApiRequest, body: &mut Value) -> HttpAction {

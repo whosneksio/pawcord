@@ -72,6 +72,7 @@ impl Flow {
         let Some(path) = path.map(str::to_owned) else {
             return Ok(self.send(&host, request.map(streamed)).await);
         };
+        self.registry.hub().note_login(request.headers());
         let wants_response = self.registry.wants_response(request.method(), &path);
         let Some(wants_body) = self
             .registry

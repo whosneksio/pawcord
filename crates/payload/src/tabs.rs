@@ -7,11 +7,11 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 
 use pawcord_plugin_api::catalog::{Clear, PLUGINS};
-use pawcord_plugin_api::page::{Action, SettingInfo, UserPluginInfo};
-use pawcord_plugin_api::setting::{Kind, colour};
+use pawcord_plugin_api::page::{Action, SettingInfo};
+use pawcord_plugin_api::setting::{Kind, Setting, colour};
 use pawcord_plugin_api::theme::{Preset, Theme};
 
-use crate::knobs::{Place, Turn, Values, shown};
+use crate::knobs::{Place, Turn, Values, is_edited, is_typed, shown, text_of};
 use crate::switches::{Known, Switch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,9 +74,11 @@ pub enum Act {
     Turn(Place, Turn),
     /// Opens `config.toml` with this value in it.
     Edit(Place),
+    /// Opens the editor for this value.
+    EditHere(Place),
     /// The first of two clicks, as [`Self::AskReset`].
     AskDefaults,
-    Defaults(&'static str),
+    Defaults(Subject),
     /// The first of two clicks, as [`Self::AskReset`].
     AskClear,
     TestToast,
@@ -191,6 +193,30 @@ pub enum Row {
     },
 }
 
+/// A text field, whose text is in [`crate::editor::form`].
+#[derive(Debug)]
+pub struct Input {
+    pub key: &'static str,
+    pub label: &'static str,
+    /// Seen while the field is empty.
+    pub hint: &'static str,
+    /// Whether it can be changed now.
+    pub live: bool,
+    pub setting: Setting,
+}
+
+/// An activity, about as Discord shows it.
+#[derive(Debug, Default)]
+pub struct Card {
+    pub kind: &'static str,
+    pub name: &'static str,
+    pub lines: Vec<&'static str>,
+    pub timer: Option<&'static str>,
+    pub buttons: Vec<&'static str>,
+    /// Links to the large and the small one.
+    pub pictures: [Option<&'static str>; 2],
+}
+
 #[derive(Debug)]
 pub enum Block {
     /// The head of the page, with a name and a line about it.
@@ -205,6 +231,9 @@ pub enum Block {
     Grid(Vec<Button>),
     /// Below each other, in a box.
     Rows(Vec<Row>),
+    /// Next to each other. Only in the window, and only if it has text fields.
+    Inputs(Vec<Input>),
+    Card(Card),
 }
 
 /// How many buttons of a [`Block::Grid`] are next to each other.
@@ -221,6 +250,10 @@ pub struct Content {
     pub sections: Vec<Vec<Block>>,
     /// The first one belongs to the message [`FIRST`], and so on.
     pub acts: Vec<Act>,
+    /// Whether there are text fields.
+    form: bool,
+    /// Whether there is an editor for a single value.
+    editor: bool,
 }
 
 /// Phoenix's "Settings", a gear.
@@ -228,15 +261,35 @@ const GEAR: u16 = 0x22a;
 /// Phoenix's "Refresh".
 const REFRESH: u16 = 0x213;
 
-/// More settings than these are shown in the page, which scrolls, and not in a window over it.
-const FIT: usize = 8;
+/// What stands next to each other in the window with the settings of CustomRPC, from the top.
+const CUSTOM_RPC: [&[&str]; 14] = [
+    &["application_id", "name"],
+    &["type"],
+    &["stream_url"],
+    &["details", "details_url"],
+    &["state", "state_url"],
+    &["party_size", "party_max"],
+    &["timer"],
+    &["start", "end"],
+    &["large_image", "large_text"],
+    &["large_url"],
+    &["small_image", "small_text"],
+    &["small_url"],
+    &["button1_text", "button1_url"],
+    &["button2_text", "button2_url"],
+];
+/// Characters of a line about a setting that have room in its empty text field.
+const HINT: usize = 60;
 
 const FULL: &str = "There is no room for more. config.toml has switches for all of them.";
 
 impl Content {
     /// `bar` if the tabs have no rows of their own in the sidebar.
     pub fn new(tab: Tab, view: &View, known: &Known, report: &Report, bar: bool) -> Self {
-        let mut content = Self::default();
+        let mut content = Self {
+            editor: has_editor(known),
+            ..Self::default()
+        };
         if bar {
             let buttons = Tab::ALL
                 .iter()
@@ -263,8 +316,12 @@ impl Content {
     }
 
     /// The settings of one plugin, for a window that has the name and the line about it on top already.
-    pub fn of_plugin(subject: Subject, asked: bool, known: &Known) -> Self {
-        let mut content = Self::default();
+    pub fn of_plugin(subject: Subject, asked: bool, known: &Known, form: bool) -> Self {
+        let mut content = Self {
+            form,
+            editor: has_editor(known),
+            ..Self::default()
+        };
         if !content.mistake(known) {
             content.settings(subject, asked, known);
         }
@@ -618,7 +675,8 @@ impl Content {
             if filter.shows(on) {
                 let switch = Switch::Plugin(place);
                 let texts = [plugin.name, plugin.about];
-                let settings = plugin.clear.is_some().then_some(Subject::BuiltIn(place));
+                let has_settings = plugin.clear.is_some() || !(plugin.settings)().is_empty();
+                let settings = has_settings.then_some(Subject::BuiltIn(place));
                 rows.extend(self.plugin_row(plugin.name, texts, on, switch, settings));
             }
         }
@@ -697,14 +755,24 @@ impl Content {
     fn settings(&mut self, subject: Subject, asked: bool, known: &Known) {
         match subject {
             Subject::BuiltIn(place) => {
-                let clear = PLUGINS.get(place).and_then(|plugin| plugin.clear.as_ref());
-                if let Some(clear) = clear {
+                let Some(plugin) = PLUGINS.get(place) else {
+                    return;
+                };
+                if let Some(clear) = &plugin.clear {
                     self.clear(clear, asked);
+                }
+                let settings = (plugin.settings)();
+                if !settings.is_empty() {
+                    let on = known.states.plugins[place];
+                    self.values(subject, &settings, state_of(on, None), None, asked, known);
                 }
             }
             Subject::Mine(id) => {
                 if let Some(plugin) = known.page.plugins.iter().find(|p| p.id == id) {
-                    self.mine(id, plugin, asked, known);
+                    let on = known.states.mine.contains(id);
+                    let state = state_of(on, plugin.problem.as_deref());
+                    let note = plugin.settings_note.as_deref();
+                    self.values(subject, &plugin.settings, state, note, asked, known);
                 }
             }
         }
@@ -728,42 +796,46 @@ impl Content {
         self.sections.push(section);
     }
 
-    fn mine(&mut self, id: &'static str, plugin: &UserPluginInfo, asked: bool, known: &Known) {
-        let mut section = Vec::new();
-        let on = known.states.mine.contains(&plugin.id);
-        if !on {
-            section.push(Block::Text(
-                "The plugin is off. What you set counts once it is on.",
-            ));
-        } else if let Some(problem) = &plugin.problem {
-            let text = format!("Not running: {}", clean(problem, PROBLEM));
-            section.push(Block::Text(keep(&text)));
-        }
+    /// All that can be set for a plugin, below `state` and above `note`.
+    fn values(
+        &mut self,
+        plugin: Subject,
+        settings: &[SettingInfo],
+        state: Option<Block>,
+        note: Option<&str>,
+        asked: bool,
+        known: &Known,
+    ) {
+        let mut section: Vec<_> = state.into_iter().collect();
         // First, so that there is a message left for it. It stands below the settings.
         let (label, act) = if asked {
-            ("Yes, Reset", Act::Defaults(id))
+            ("Yes, Reset", Act::Defaults(plugin))
         } else {
             ("Reset to defaults", Act::AskDefaults)
         };
-        let reset = (!plugin.settings.is_empty())
+        let reset = (!settings.is_empty())
             .then(|| self.button("defaults", label, asked, act))
             .flatten();
-        let values = known.states.values.get(&plugin.id);
-        let rows: Vec<_> = plugin
-            .settings
-            .iter()
-            .map_while(|info| self.setting(id, info, values))
-            .collect();
-        let full = rows.len() < plugin.settings.len();
-        if !rows.is_empty() {
-            section.push(Block::Rows(rows));
-        }
+        let values = known.states.values_of(plugin);
+        let full = if self.form {
+            self.form(plugin, settings, values, &known.page.pictures, &mut section)
+        } else {
+            let rows: Vec<_> = settings
+                .iter()
+                .map_while(|info| self.setting(plugin, info, values))
+                .collect();
+            let full = rows.len() < settings.len();
+            if !rows.is_empty() {
+                section.push(Block::Rows(rows));
+            }
+            full
+        };
         if full {
             section.push(Block::Text(
                 "There is no room for more. The others can be set in config.toml.",
             ));
         }
-        if let Some(note) = &plugin.settings_note {
+        if let Some(note) = note {
             section.push(Block::Text(keep(note)));
         }
         if let Some(reset) = reset {
@@ -777,10 +849,110 @@ impl Content {
         self.sections.push(section);
     }
 
+    /// As [`Self::setting`] for each, but with text fields. Says whether something was left out.
+    fn form(
+        &mut self,
+        plugin: Subject,
+        settings: &[SettingInfo],
+        values: Option<&Values>,
+        pictures: &[Option<String>; 2],
+        section: &mut Vec<Block>,
+    ) -> bool {
+        let find = |key: &str| settings.iter().find(|info| info.key == key);
+        let activity = Activity {
+            settings,
+            values,
+            pictures,
+        };
+        let lines: Vec<Vec<&SettingInfo>> = if is_custom_rpc(plugin) {
+            // Those that count for nothing now are left out.
+            let is_custom = activity.text("timer") == "custom";
+            let counts = |line: &&&[&str]| is_custom || line[0] != "start";
+            section.push(Block::Card(activity.card()));
+            let lines = CUSTOM_RPC.iter().filter(counts);
+            lines
+                .map(|line| line.iter().filter_map(|key| find(key)).collect())
+                .collect()
+        } else {
+            settings.iter().map(|info| vec![info]).collect()
+        };
+        for line in lines {
+            if line.iter().all(|info| is_typed(&info.setting)) {
+                let about = |info: &SettingInfo| clean(&info.setting.description, LONGEST);
+                let mut long = Vec::new();
+                let inputs = line.iter().map(|info| {
+                    let about = about(info);
+                    let default = &info.setting.default;
+                    let hint = match info.setting.kind {
+                        Kind::Number if about.is_empty() => default.to_string(),
+                        _ if about.chars().count() > HINT => {
+                            long.push(Block::Text(keep(&about)));
+                            String::new()
+                        }
+                        _ => about,
+                    };
+                    let live = info.key != "stream_url"
+                        || !is_custom_rpc(plugin)
+                        || activity.text("type") == "streaming";
+                    Input {
+                        key: keep(&info.key),
+                        label: keep(&info.setting.label),
+                        hint: keep(&hint),
+                        live,
+                        setting: info.setting.clone(),
+                    }
+                });
+                section.push(Block::Inputs(inputs.collect()));
+                section.append(&mut long);
+                continue;
+            }
+            for info in line {
+                // In a row, buttons would leave no room for the name in the narrow window.
+                if info.setting.kind == Kind::Select {
+                    let Some(grid) = self.options(plugin, info, values) else {
+                        return true;
+                    };
+                    section.push(Block::Text(keep(&info.setting.label)));
+                    if !info.setting.description.is_empty() {
+                        section.push(Block::Text(keep(&info.setting.description)));
+                    }
+                    section.push(grid);
+                    continue;
+                }
+                let Some(row) = self.setting(plugin, info, values) else {
+                    return true;
+                };
+                match section.last_mut() {
+                    Some(Block::Rows(rows)) => rows.push(row),
+                    _ => section.push(Block::Rows(vec![row])),
+                }
+            }
+        }
+        false
+    }
+
+    /// All options of a setting, as buttons of the same width.
+    fn options(
+        &mut self,
+        plugin: Subject,
+        info: &SettingInfo,
+        values: Option<&Values>,
+    ) -> Option<Block> {
+        let key = keep(&info.key);
+        let (now, _) = shown(info, values);
+        let mut buttons = Vec::new();
+        for option in &info.setting.options {
+            let act = Act::Turn(Place { plugin, key }, Turn::Pick(keep_exact(option)));
+            let id = keep(&format!("pick-{key}-{option}"));
+            buttons.push(self.button(id, keep(&capital(option)), now == option.as_str(), act)?);
+        }
+        Some(Block::Grid(buttons))
+    }
+
     /// `None` if there are not enough messages left for all of its buttons.
     fn setting(
         &mut self,
-        plugin: &'static str,
+        plugin: Subject,
         info: &SettingInfo,
         values: Option<&Values>,
     ) -> Option<Row> {
@@ -837,16 +1009,18 @@ impl Content {
                     message: self.message(Act::Turn(place, Turn::Flip))?,
                 });
             }
-            Kind::String | Kind::List => vec![self.edit(id("edit"), place)?],
+            Kind::String | Kind::List => vec![self.edit(id("edit"), place, setting)?],
             Kind::Number => {
                 let number = keep(&value.to_string());
-                self.around(place, ["-", "+"], vec![End::Text(number)])?
+                let mut ends = self.around(place, ["-", "+"], vec![End::Text(number)])?;
+                ends.push(self.edit(id("edit"), place, setting)?);
+                ends
             }
             Kind::Color => {
                 let swatch = End::Swatch(colour(text).unwrap_or_default());
                 let mut ends =
                     self.around(place, ["<", ">"], vec![swatch, End::Text(keep(text))])?;
-                ends.push(self.edit(id("edit"), place)?);
+                ends.push(self.edit(id("edit"), place, setting)?);
                 ends
             }
             Kind::Select => {
@@ -879,8 +1053,13 @@ impl Content {
         })
     }
 
-    fn edit(&mut self, id: &'static str, place: Place) -> Option<End> {
-        let button = self.button(id, "Edit in config.toml", false, Act::Edit(place))?;
+    fn edit(&mut self, id: &'static str, place: Place, setting: &Setting) -> Option<End> {
+        let (label, act) = if self.editor && is_edited(setting) {
+            ("Edit", Act::EditHere(place))
+        } else {
+            ("Edit in config.toml", Act::Edit(place))
+        };
+        let button = self.button(id, label, false, act)?;
         Some(End::Button(button))
     }
 
@@ -1019,6 +1198,11 @@ impl Content {
     }
 }
 
+/// Without it, as in Safe Mode, values are only shown, with a button for `config.toml`.
+fn has_editor(known: &Known) -> bool {
+    known.quick.live && known.quick.editor
+}
+
 /// The name of a plugin and the line about it. `None` if it is gone.
 pub fn head(subject: Subject, known: &Known) -> Option<(&'static str, &'static str)> {
     match subject {
@@ -1033,15 +1217,120 @@ pub fn head(subject: Subject, known: &Known) -> Option<(&'static str, &'static s
     }
 }
 
-/// Whether the settings of this plugin have room in a window that does not scroll.
-pub fn fits(subject: Subject, known: &Known) -> bool {
-    match subject {
-        Subject::BuiltIn(_) => true,
+fn is_custom_rpc(subject: Subject) -> bool {
+    matches!(subject, Subject::BuiltIn(place) if PLUGINS[place].name == "CustomRPC")
+}
+
+/// The key and the text of each text field that the settings of this plugin can have.
+pub fn input_texts(subject: Subject, known: &Known) -> Vec<(&'static str, String)> {
+    let built_in;
+    let settings = match subject {
+        Subject::BuiltIn(place) => {
+            built_in = (PLUGINS[place].settings)();
+            &built_in[..]
+        }
         Subject::Mine(id) => {
             let plugin = known.page.plugins.iter().find(|p| p.id == id);
-            plugin.is_some_and(|plugin| plugin.settings.len() <= FIT)
+            plugin.map_or(&[][..], |plugin| &plugin.settings)
+        }
+    };
+    let values = known.states.values_of(subject);
+    settings
+        .iter()
+        .filter(|info| is_typed(&info.setting))
+        .map(|info| (keep(&info.key), text_of(info, values)))
+        .collect()
+}
+
+/// The settings of CustomRPC that decide about its pictures: the large one, the small one, and whose they are.
+pub const PICTURES: [&str; 3] = ["large_image", "small_image", "application_id"];
+
+/// What is set for CustomRPC.
+struct Activity<'a> {
+    settings: &'a [SettingInfo],
+    values: Option<&'a Values>,
+    pictures: &'a [Option<String>; 2],
+}
+
+impl Activity<'_> {
+    fn value(&self, key: &str) -> Option<pawcord_plugin_api::Value> {
+        let info = self.settings.iter().find(|info| info.key == key)?;
+        Some(shown(info, self.values).0)
+    }
+
+    fn text(&self, key: &str) -> String {
+        let value = self.value(key);
+        let text = value.as_ref().and_then(|value| value.as_str());
+        clean(text.unwrap_or_default(), PREVIEW)
+    }
+
+    fn number(&self, key: &str) -> u64 {
+        self.value(key)
+            .and_then(|value| value.as_u64())
+            .unwrap_or_default()
+    }
+
+    fn card(&self) -> Card {
+        let name = self.text("name");
+        if name.trim().is_empty() {
+            return Card {
+                kind: "Preview",
+                name: "Nothing is shown without an Application Name.",
+                ..Card::default()
+            };
+        }
+        let kind = match self.text("type").as_str() {
+            "streaming" => "Streaming".to_owned(),
+            "listening" => format!("Listening to {name}"),
+            "watching" => format!("Watching {name}"),
+            "competing" => format!("Competing in {name}"),
+            _ => "Playing".to_owned(),
+        };
+        let (size, most) = (self.number("party_size"), self.number("party_max"));
+        let mut state = self.text("state");
+        if size > 0 && most > 0 {
+            state = format!("{state} ({size} of {most})");
+        }
+        let lines = [self.text("details"), state];
+        let buttons = [1, 2].into_iter().filter(|number| {
+            let is_set = |part| !self.text(&format!("button{number}_{part}")).is_empty();
+            is_set("text") && is_set("url")
+        });
+        Card {
+            kind: keep(&kind),
+            name: keep(&name),
+            lines: lines
+                .iter()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| keep(line))
+                .collect(),
+            timer: (self.text("timer") != "none").then_some("00:00"),
+            buttons: buttons
+                .map(|number| keep(&self.text(&format!("button{number}_text"))))
+                .collect(),
+            pictures: std::array::from_fn(|place| {
+                // The launcher is a moment behind.
+                let is_set = !self.text(PICTURES[place]).trim().is_empty();
+                self.pictures[place].as_deref().filter(|_| is_set).map(keep)
+            }),
         }
     }
+}
+
+fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().map(char::to_uppercase);
+    first.into_iter().flatten().chain(letters).collect()
+}
+
+/// Why what is set for a plugin doesn't count now.
+fn state_of(on: bool, problem: Option<&str>) -> Option<Block> {
+    if !on {
+        let says = "The plugin is off. What you set counts once it is on.";
+        return Some(Block::Text(says));
+    }
+    let text = format!("Not running: {}", clean(problem?, PROBLEM));
+    Some(Block::Text(keep(&text)))
 }
 
 /// The version and, if the settings can be read, how many plugins are on.
@@ -1095,7 +1384,7 @@ fn clean(text: &str, longest: usize) -> String {
 }
 
 /// Phoenix takes texts that last as long as the process. Each different one is kept once.
-fn keep(text: &str) -> &'static str {
+pub fn keep(text: &str) -> &'static str {
     keep_exact(&clean(text, LONGEST))
 }
 
@@ -1168,7 +1457,12 @@ mod tests {
                         }
                     }
                 }
-                Block::Title(_) | Block::Text(_) | Block::Note(..) | Block::Banner(..) => {}
+                Block::Inputs(inputs) => assert!(inputs.iter().all(|input| ids.insert(input.key))),
+                Block::Title(_)
+                | Block::Text(_)
+                | Block::Note(..)
+                | Block::Banner(..)
+                | Block::Card(_) => {}
             }
         }
         messages.sort();
@@ -1212,7 +1506,8 @@ mod tests {
             problem: "no id".into(),
         });
         let all = content(Tab::Plugins, View::START, &known);
-        assert_eq!(all.acts.len(), 3 + PLUGINS.len() + 1 + 1 + 2);
+        // Two of the built-in ones have a gear.
+        assert_eq!(all.acts.len(), 3 + PLUGINS.len() + 2 + 1 + 2);
         assert!(all.acts.contains(&Act::Send(Action::ReloadPlugins)));
         assert!(all.acts.contains(&Act::Flip(Switch::Mine("p0"))));
         let shown = texts(&all);
@@ -1283,12 +1578,13 @@ mod tests {
         let values = values.as_object().unwrap().clone();
         known.states.values.insert("p1".into(), values);
         let page = content(Tab::Plugins, OPEN, &known);
-        let place = |key| Place { plugin: "p1", key };
+        let place = |key| Place { plugin: P1, key };
         for act in [
             Act::Configure(None),
             Act::AskDefaults,
             Act::Turn(place("b"), Turn::Flip),
             Act::Turn(place("n"), Turn::Down),
+            Act::Edit(place("n")),
             Act::Turn(place("s"), Turn::Pick("b")),
             Act::Turn(place("l"), Turn::Up),
             Act::Turn(place("c"), Turn::Up),
@@ -1311,7 +1607,7 @@ mod tests {
             ..OPEN
         };
         let sure = content(Tab::Plugins, asked, &known);
-        assert!(sure.acts.contains(&Act::Defaults("p1")));
+        assert!(sure.acts.contains(&Act::Defaults(P1)));
 
         // One that is gone leads back to the list, and so does a click on the tab.
         known.page.plugins.pop();
@@ -1353,8 +1649,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(geared.len(), 2, "{geared:?}");
-        assert_eq!((geared[0].0, geared[1].0), ("MessageLogger", "Plugin 1"));
+        let names: Vec<_> = geared.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["MessageLogger", "CustomRPC", "Plugin 1"]);
     }
 
     #[test]
@@ -1362,22 +1658,17 @@ mod tests {
         let mut known = with_settings(serde_json::json!([
             {"key":"b","type":"bool","label":"Flag","default":true,"value":true},
         ]));
-        let window = |asked, known: &Known| checked(Content::of_plugin(P1, asked, known));
+        let window = |asked, known: &Known| checked(Content::of_plugin(P1, asked, known, true));
         let flip = Act::Turn(
             Place {
-                plugin: "p1",
+                plugin: P1,
                 key: "b",
             },
             Turn::Flip,
         );
         assert_eq!(window(false, &known).acts, [Act::AskDefaults, flip]);
-        assert_eq!(window(true, &known).acts, [Act::Defaults("p1"), flip]);
+        assert_eq!(window(true, &known).acts, [Act::Defaults(P1), flip]);
         assert_eq!(head(P1, &known), Some(("Plugin 1", "Does things.")));
-        assert!(fits(P1, &known));
-
-        let one = known.page.plugins[1].settings[0].clone();
-        known.page.plugins[1].settings = vec![one; FIT + 1];
-        assert!(!fits(P1, &known));
 
         known.states.broken = Some("line 3".into());
         assert_eq!(window(false, &known).acts, [Act::Send(Action::OpenConfig)]);
@@ -1394,7 +1685,7 @@ mod tests {
         let logger = Subject::BuiltIn(place.unwrap());
         let list = content(Tab::Plugins, View::START, &known);
         assert!(list.acts.contains(&Act::Configure(Some(logger))));
-        let acts = |asked| checked(Content::of_plugin(logger, asked, &known)).acts;
+        let acts = |asked| checked(Content::of_plugin(logger, asked, &known, true)).acts;
         assert_eq!(acts(false), [Act::AskClear]);
         assert_eq!(acts(true), [Act::Send(Action::ClearMessages)]);
         // Also without the window.
@@ -1405,6 +1696,158 @@ mod tests {
         };
         let page = content(Tab::Plugins, view, &known);
         assert_eq!(page.acts, [Act::Configure(None), Act::AskClear]);
+    }
+
+    #[test]
+    fn a_built_in_plugin_has_settings_too() {
+        let known = known(0);
+        let place = PLUGINS.iter().position(|p| p.name == "CustomRPC").unwrap();
+        let plugin = Subject::BuiltIn(place);
+        let view = View {
+            plugin: Some(plugin),
+            ..OPEN
+        };
+        let page = content(Tab::Plugins, view, &known);
+        let place = |key| Place { plugin, key };
+        assert!(page.acts.contains(&Act::Edit(place("button2_url"))));
+        assert!(page.acts.contains(&Act::Turn(place("type"), Turn::Up)));
+        assert!(!texts(&page).contains("There is no room for more"));
+    }
+
+    fn inputs(content: &Content) -> Vec<&Input> {
+        let blocks = content.sections.iter().flatten();
+        blocks
+            .filter_map(|block| match block {
+                Block::Inputs(inputs) => Some(inputs),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn the_window_for_custom_rpc_has_a_place_for_every_setting() {
+        let place = PLUGINS.iter().position(|p| p.name == "CustomRPC").unwrap();
+        let plugin = Subject::BuiltIn(place);
+        let keys: Vec<_> = (PLUGINS[place].settings)()
+            .into_iter()
+            .map(|info| info.key)
+            .collect();
+        let mut placed: Vec<_> = CUSTOM_RPC.iter().copied().flatten().collect();
+        assert_eq!(placed.len(), keys.len());
+        placed.retain(|key| !keys.iter().any(|known| known == *key));
+        assert!(placed.is_empty(), "{placed:?}");
+
+        let mut known = known(0);
+        let window = |known: &Known| checked(Content::of_plugin(plugin, false, known, true));
+        let plain = window(&known);
+        assert!(!plain.acts.iter().any(|act| matches!(act, Act::Edit(_))));
+        let has = |content: &Content, key| {
+            let live = |input: &&Input| input.key == key;
+            inputs(content)
+                .into_iter()
+                .find(live)
+                .map(|input| input.live)
+        };
+        assert_eq!(has(&plain, "stream_url"), Some(false));
+        assert_eq!(has(&plain, "start"), None);
+        assert!(texts(&plain).contains("Nothing is shown without"));
+
+        let values = serde_json::json!({"type": "streaming", "timer": "custom", "name": "Paws",
+            "state": "In a box", "party_size": 1, "party_max": 5, "large_image": "cart",
+            "button1_text": "Look", "button1_url": "https://example.com", "button2_text": "No link"});
+        let values = values.as_object().unwrap().clone();
+        known.states.built_in.insert("CustomRPC".into(), values);
+        known.page.pictures = ["large", "small"].map(|link| Some(link.to_owned()));
+        let full = window(&known);
+        assert_eq!(has(&full, "stream_url"), Some(true));
+        assert_eq!(has(&full, "start"), Some(true));
+        let card = full
+            .sections
+            .iter()
+            .flatten()
+            .find_map(|block| match block {
+                Block::Card(card) => Some(card),
+                _ => None,
+            });
+        let card = card.unwrap();
+        assert_eq!((card.kind, card.name), ("Streaming", "Paws"));
+        assert_eq!(card.lines, ["In a box (1 of 5)"]);
+        assert_eq!(card.buttons, ["Look"]);
+        // The launcher's small one is from before it was taken away.
+        assert_eq!(card.pictures, [Some("large"), None]);
+        // Four buttons beside a text leave no room for it in the window.
+        let is_picks = |block: &&Block| matches!(block, Block::Grid(buttons) if buttons.len() == 4);
+        assert_eq!(full.sections.iter().flatten().filter(is_picks).count(), 1);
+
+        // Each field in the window has a text, also those that are only there for some values.
+        let held = input_texts(plugin, &known);
+        let holds = |key| {
+            held.iter()
+                .find(|(held, _)| *held == key)
+                .map(|(_, t)| t.as_str())
+        };
+        assert!(inputs(&full).iter().all(|input| holds(input.key).is_some()));
+        assert_eq!(
+            (holds("name"), holds("party_max")),
+            (Some("Paws"), Some("5"))
+        );
+    }
+
+    #[test]
+    fn a_window_has_text_fields_for_user_plugins_too() {
+        let known = with_settings(serde_json::json!([
+            {"key":"b","type":"bool","label":"Flag","default":true,"value":true},
+            {"key":"t","type":"string","label":"Words","default":"hi","value":"hi",
+             "description": "d".repeat(HINT + 1)},
+            {"key":"m","type":"string","label":"Lines","default":"","value":"","multiline":true},
+            {"key":"n","type":"number","label":"Count","default":5,"value":5},
+        ]));
+        let window = checked(Content::of_plugin(P1, false, &known, true));
+        let shown: Vec<_> = inputs(&window).iter().map(|i| (i.key, i.hint)).collect();
+        assert_eq!(shown, [("t", ""), ("n", "5")]);
+        assert!(texts(&window).contains(&"d".repeat(HINT + 1)));
+        let place = Place {
+            plugin: P1,
+            key: "m",
+        };
+        assert!(window.acts.contains(&Act::Edit(place)));
+        let held = [("t", "hi".to_owned()), ("n", String::new())];
+        assert_eq!(input_texts(P1, &known), held);
+    }
+
+    #[test]
+    fn texts_lists_and_colours_are_edited_here_if_there_is_an_editor() {
+        let mut known = with_settings(serde_json::json!([
+            {"key":"t","type":"string","label":"T","default":"","value":""},
+            {"key":"m","type":"string","label":"M","default":"","value":"","multiline":true},
+            {"key":"l","type":"list","label":"L","default":[],"value":[]},
+            {"key":"c","type":"color","label":"C","default":"#102030","value":"#102030"},
+            {"key":"n","type":"number","label":"N","default":5,"value":5},
+        ]));
+        let keys = |content: &Content, here: bool| -> Vec<_> {
+            let key = |act: &Act| match act {
+                Act::EditHere(place) if here => Some(place.key),
+                Act::Edit(place) if !here => Some(place.key),
+                _ => None,
+            };
+            content.acts.iter().filter_map(key).collect()
+        };
+        let page = |known: &Known| content(Tab::Plugins, OPEN, known);
+        let window = |known: &Known| checked(Content::of_plugin(P1, false, known, true));
+
+        assert!(keys(&page(&known), true).is_empty());
+        assert_eq!(keys(&page(&known), false), ["t", "m", "l", "c", "n"]);
+        // It writes through the thread of Quick CSS, so it needs that too.
+        known.quick.editor = true;
+        assert!(keys(&page(&known), true).is_empty());
+
+        known.quick.live = true;
+        assert_eq!(keys(&page(&known), true), ["t", "m", "l", "c"]);
+        assert_eq!(keys(&page(&known), false), ["n"]);
+        // The others have text fields there.
+        assert_eq!(keys(&window(&known), true), ["m", "l", "c"]);
+        assert!(keys(&window(&known), false).is_empty());
     }
 
     #[test]
