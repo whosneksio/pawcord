@@ -1,4 +1,5 @@
 //! Phoenix starts itself anew for an update or a reload. The new process gets the payload too.
+//! Other programs only get another environment, see [`reports`].
 
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
@@ -9,11 +10,12 @@ use pawcord_plugin_api::bridge::INIT_EXPORT;
 use pawcord_scanner::PeImage;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    ResumeThread, STARTUPINFOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
-use crate::{Import, STATE};
+use crate::{Import, STATE, reports};
 
 type CreateProcess = unsafe extern "system" fn(
     PCWSTR,
@@ -53,12 +55,28 @@ unsafe extern "system" fn create_process(
 ) -> BOOL {
     // SAFETY: both are null or text with a zero at the end, as the real function wants.
     let follow = GUARD.run(|| unsafe { is_own_program(application, command_line) }) == Some(true);
-    let flags_now = if follow {
+    let mut flags_now = if follow {
         flags | CREATE_SUSPENDED
     } else {
         flags
     };
-    // SAFETY: the type of this function, and the caller's arguments with one more flag.
+    let ours = if follow {
+        None
+    } else {
+        // SAFETY: the caller's own arguments, which belong together.
+        GUARD
+            .run(|| unsafe { without_reports(environment, flags) })
+            .flatten()
+    };
+    let environment = match &ours {
+        Some(block) => {
+            flags_now |= CREATE_UNICODE_ENVIRONMENT;
+            block.as_ptr().cast()
+        }
+        None => environment,
+    };
+    // SAFETY: the type of this function, and the caller's arguments, but for the flags and an environment
+    // of our own that lives through the call and is in the form that the flags say.
     let ok = unsafe {
         CREATE_PROCESS.real::<CreateProcess>()(
             application,
@@ -103,6 +121,52 @@ unsafe extern "system" fn create_process(
     ok
 }
 
+/// # Safety
+/// `environment` must be null or a block as `CreateProcessW` takes it with these flags.
+unsafe fn without_reports(
+    environment: *const c_void,
+    flags: PROCESS_CREATION_FLAGS,
+) -> Option<Vec<u16>> {
+    let variables: Vec<(OsString, OsString)> = if environment.is_null() {
+        // The new program would get a copy of ours.
+        std::env::vars_os().collect()
+    } else if flags.contains(CREATE_UNICODE_ENVIRONMENT) {
+        // SAFETY: the caller's promise, and the flag says that it is UTF-16.
+        unsafe { variables_of(environment.cast()) }
+    } else {
+        return None;
+    };
+    let block = reports::environment(
+        variables
+            .iter()
+            .map(|(name, value)| (name.as_os_str(), value.as_os_str())),
+    )?;
+    tracing::info!("NoTrack keeps the crash reports of a helper here");
+    Some(block)
+}
+
+/// # Safety
+/// `block` must be a UTF-16 environment: texts with a zero at the end, and an empty one after the last.
+unsafe fn variables_of(block: *const u16) -> Vec<(OsString, OsString)> {
+    const EQUALS: u16 = b'=' as u16;
+    let mut next = PCWSTR(block);
+    let mut variables = Vec::new();
+    loop {
+        // SAFETY: the start of a text in the block, or of the empty one at its end.
+        let text = unsafe { next.as_wide() };
+        if text.is_empty() {
+            return variables;
+        }
+        // The names of some hidden ones, such as `=C:`, start with the sign.
+        if let Some(at) = text.iter().skip(1).position(|c| *c == EQUALS) {
+            let (name, value) = text.split_at(at + 1);
+            variables.push((OsString::from_wide(name), OsString::from_wide(&value[1..])));
+        }
+        // SAFETY: behind the zero of this text there is another one, since it was not the empty one.
+        next = PCWSTR(unsafe { next.0.add(text.len() + 1) });
+    }
+}
+
 /// Whether the program to start has this one's file name. The folder may differ, since each version of
 /// Phoenix has its own.
 ///
@@ -140,7 +204,19 @@ fn first_word(line: &[u16]) -> OsString {
 
 #[cfg(test)]
 mod tests {
-    use super::first_word;
+    use super::{first_word, variables_of};
+
+    #[test]
+    fn the_variables_of_a_block() {
+        let block: Vec<u16> = "=C:=C:\\a\0A=b=c\0E=\0\0".encode_utf16().collect();
+        // SAFETY: it ends with an empty text.
+        let found = unsafe { variables_of(block.as_ptr()) };
+        let wanted = [("=C:", r"C:\a"), ("A", "b=c"), ("E", "")];
+        assert_eq!(
+            found,
+            wanted.map(|(name, value)| (name.into(), value.into()))
+        );
+    }
 
     #[test]
     fn the_program_in_a_command_line() {

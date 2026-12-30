@@ -262,7 +262,7 @@ fn arrange(kinds: &[u32], page: usize, kept: bool, heading_may_go: bool) -> Vec<
         Some(Slot::Old(at)) => kind(*at) == Some(LINE),
         Some(_) => false,
     };
-    let mut slots = Vec::with_capacity(kinds.len() + 7);
+    let mut slots = Vec::with_capacity(kinds.len() + Tab::ALL.len() + 3);
     for at in 0..=kinds.len() {
         if at == section {
             if !is_line(slots.last()) {

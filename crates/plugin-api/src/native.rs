@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::page::replace;
 
 /// [`NativeReport`] as JSON, in pawcord's folder until the launcher takes it.
-const REPORT_FILE: &str = "native-report.json";
+const REPORT_FILE: &str = r"state\native-report.json";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeReport {
@@ -86,7 +86,7 @@ mod tests {
     #[test]
     fn a_report_is_taken_once() {
         let folder = std::env::temp_dir().join(format!("pawcord-native-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        crate::folders::make(&folder).unwrap();
         assert_eq!(NativeReport::take(&folder), None);
         let report = NativeReport {
             base: 0x7ff6_a120_0000,

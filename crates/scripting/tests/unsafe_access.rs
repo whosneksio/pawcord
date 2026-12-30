@@ -90,7 +90,13 @@ async fn refused_unless_both_places_allow_it() {
             plugin.on_request(&mut asked).await,
             HttpAction::Allow
         ));
-        assert!(!bench.folder.0.join("plugin-data/t/storage.json").exists());
+        assert!(
+            !bench
+                .folder
+                .0
+                .join("data/plugin-data/t/storage.json")
+                .exists()
+        );
     }
 
     // Approved, but not on.

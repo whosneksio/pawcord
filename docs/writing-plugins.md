@@ -220,10 +220,10 @@ pawcord.commands.register({
 
 ### Logging
 
-- Writes to the console and `%LocalAppData%\pawcord\pawcord.log` (ANSI stripped in file):
+- Writes to the page Console in Discord's settings, to pawcord's window, and to `%LocalAppData%\pawcord\logs\pawcord.log` (ANSI stripped in file):
   `17:04:12  INFO [plugin:no-shouting] text {"or":"objects"}`
 - `console.debug/info/warn/error` map to `pawcord.log.*`; `console.log` maps to `pawcord.log.info`. All levels print, including `debug`.
-- Colour escape codes (e.g. `\x1b[32mgreen\x1b[0m`) work in console; other terminal control codes and line breaks are stripped.
+- Colour escape codes (e.g. `\x1b[32mgreen\x1b[0m`) work in the window; other terminal control codes and line breaks are stripped.
 
 ### Toasts
 

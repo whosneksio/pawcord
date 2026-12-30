@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
+use pawcord_plugin_api::folders;
 use pawcord_plugin_api::page::{ALLOW_UNSAFE_PLUGINS, GENERAL, USER_PLUGINS};
 use pawcord_plugin_api::theme::CONFIG_FILE;
 use pawcord_plugin_api::toast::Toast;
@@ -98,7 +99,7 @@ pub async fn main(words: impl Iterator<Item = OsString>) -> Result<()> {
         .event_format(console::WindowLines)
         .init();
     let data = std::env::temp_dir().join(format!("pawcord-dev-{}", std::process::id()));
-    std::fs::create_dir_all(&data)?;
+    folders::make(&data)?;
     let result = tokio::select! {
         result = follow(&options, &data) => result,
         _ = tokio::signal::ctrl_c() => Ok(()),
@@ -349,7 +350,7 @@ mod tests {
     async fn a_starter_runs_with_the_samples() {
         let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
         let data = std::env::temp_dir().join(format!("pawcord-dev-test-{}", std::process::id()));
-        std::fs::create_dir_all(&data).unwrap();
+        folders::make(&data).unwrap();
         let mut options = Options {
             folder: std::path::absolute(examples.join("hide-users")).unwrap(),
             settings: toml::from_str("users = ['2']").unwrap(),

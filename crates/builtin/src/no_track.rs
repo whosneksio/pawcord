@@ -5,7 +5,7 @@ use pawcord_plugin_api::{
 use serde::Deserialize;
 
 /// Answers analytics, metrics and forwarded crash reports here. Reports that go straight to a
-/// `sentry.io` host don't pass the proxy.
+/// `sentry.io` host don't pass the proxy; the payload stops them (`reports.rs`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NoTrack {}

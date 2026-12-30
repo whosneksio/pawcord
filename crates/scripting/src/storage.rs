@@ -1,4 +1,4 @@
-//! What a plugin keeps over restarts: `plugin-data\<id>\storage.json`.
+//! What a plugin keeps over restarts: `data\plugin-data\<id>\storage.json`.
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;

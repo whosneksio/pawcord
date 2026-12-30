@@ -11,6 +11,7 @@ mod native;
 mod net;
 mod page;
 mod quick;
+mod reports;
 mod respawn;
 mod sidebar;
 mod switches;

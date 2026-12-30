@@ -18,6 +18,8 @@ debug = false
 # Lets plugins of your own with unsafe = true in their manifest see and change everything, your login too.
 # Each also needs allow_unsafe = true below its [user-plugins.<id>].
 allow_unsafe_plugins = false
+# A picture behind the head of the pawcord page: PNG, JPEG, GIF or WebP, up to 16 MB. Works without a restart.
+# banner = 'C:\Users\me\Pictures\banner.png'
 
 # Drops Discord's tracking requests.
 [plugins.NoTrack]
@@ -60,6 +62,7 @@ enabled = false
 # tint = "#6b3a62"           # the hue of backgrounds and texts
 # accent = "#c45ca4"         # buttons and the like
 # brightness = 0.8           # of backgrounds: 1 as they are, 0 black
+# css = "ocean.css"          # a theme of your own from the folder themes, over these and without a restart
 # quick_css = true           # the colours in quick.css go over all these, without a restart
 
 # Single colours by Phoenix's own names.
@@ -87,6 +90,15 @@ pub struct General {
     pub debug: bool,
     /// Without it, no user plugin gets unsafe access, whatever its own table says.
     pub allow_unsafe_plugins: bool,
+    /// The user's picture for the head of the page. Without a folder, it is in that of the settings.
+    pub banner: Option<PathBuf>,
+}
+
+impl General {
+    pub fn banner_in(&self, folder: &Path) -> Option<PathBuf> {
+        let file = self.banner.as_ref()?;
+        (!file.as_os_str().is_empty()).then(|| folder.join(file))
+    }
 }
 
 pub fn load(file: &Path) -> Result<Config> {
@@ -112,6 +124,7 @@ mod tests {
         assert_eq!(config.theme, Theme::default());
         assert!(!config.general.debug);
         assert!(!config.general.allow_unsafe_plugins);
+        assert_eq!(config.general.banner, None);
         let names = |plugins| -> Vec<_> {
             pawcord_builtin::all(plugins, None)
                 .unwrap()
@@ -121,5 +134,19 @@ mod tests {
         };
         assert_eq!(names(&config.plugins), names(&PluginConfigs::new()));
         assert!(toml::from_str::<Config>("prot = 1").is_err());
+    }
+
+    #[test]
+    fn the_banner_may_be_next_to_the_settings() {
+        let banner = |text| {
+            let config: Config = toml::from_str(text).unwrap();
+            config.general.banner_in(Path::new(r"C:\data"))
+        };
+        assert_eq!(banner(""), None);
+        assert_eq!(banner("[general]\nbanner = ''"), None);
+        let near = banner("[general]\nbanner = 'a.png'");
+        assert_eq!(near, Some(r"C:\data\a.png".into()));
+        let far = banner(r"general.banner = 'D:\b.png'");
+        assert_eq!(far, Some(r"D:\b.png".into()));
     }
 }

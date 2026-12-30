@@ -7,12 +7,13 @@ Plugins and themes for **Discord Phoenix** (Discord's native `gpui` Windows clie
 
 ## Built-in Features
 
-- **NoTrack**: drops telemetry and tracking requests.
+- **NoTrack**: drops telemetry and tracking requests, and keeps crash reports from Sentry.
 - **SilentTyping**: suppresses outgoing typing indicators.
 - **MessageLogger**: keeps deleted messages in red and tracks edits, also after a restart.
 - **PhoenixAccess**: spoofs the Phoenix feature flag (off by default; requires Phoenix restart).
 - **CustomRPC**: shows an activity of your own on your profile, with timer, party, pictures and buttons (off by default).
 - **Themes**: dark theme recolouring in `.rdata` (`black`, `moss`, `plum`, `abyss`, `ember`, tint, accent, per-colour overrides).
+- **CSS themes**: your own `.css` files in the folder `themes`, picked in the settings and reloaded live.
 - **Quick CSS**: your own colours in `quick.css`, applied live in dark and light themes, with an editor inside Phoenix.
 - **Settings UI**: injected pawcord section inside Phoenix's settings (General, Plugins, Themes, Backup & Diagnostics).
 - **User plugins**: sandboxed JavaScript plugins running on QuickJS with hot reload.
@@ -28,7 +29,7 @@ cargo build --release --workspace
 
 `pawcord.exe` and `pawcord_payload.dll` must stay in the same directory. Use `--help` for flags (`--data`, `--safe-mode`, `--pid`, etc.).
 
-> Running `pawcord.exe` terminates and restarts any running Discord instance. Closing `pawcord.exe` closes Discord.
+> Running `pawcord.exe` terminates and restarts any running Discord instance. Closing its window closes Discord. It logs to a console window, which stays open after a failed start so that you can read why. The page **Console** in Discord's settings has the same log.
 
 Tests and post-update native target verification (read-only, does not launch Phoenix):
 
@@ -41,7 +42,7 @@ cargo test --release -p pawcord-payload --lib -- --ignored --nocapture
 
 ### Configuration
 
-Settings live in `%LocalAppData%\pawcord\config.toml` (editable directly or via the pawcord settings section in Phoenix). Logs are `pawcord.log` and `payload.log` in the same folder.
+Settings live in `%LocalAppData%\pawcord\config.toml` (editable directly or via the pawcord settings section in Phoenix). Logs are `pawcord.log` and `payload.log` in its folder `logs`. `data` has the CA, saved messages and what plugins keep; `state` can be deleted while pawcord is closed.
 
 ```toml
 # [plugins.*] configures built-in Rust plugins.
@@ -57,7 +58,18 @@ preset = "plum"        # black, moss, plum, abyss, ember
 accent = "#ff7a59"
 ```
 
-Plugin switches, `debug`, `quick_css` and the settings of `CustomRPC` apply live; other theme settings and `PhoenixAccess` require a Phoenix restart.
+Plugin switches, `debug`, `banner`, `css`, `quick_css` and the settings of `CustomRPC` apply live; other theme settings and `PhoenixAccess` require a Phoenix restart.
+
+### Your own banner
+
+The head of the pawcord page can show a picture of yours (PNG, JPEG, GIF or WebP, up to 16 MB). It fills the banner, so a wide one fits best:
+
+```toml
+[general]
+banner = 'C:\Users\me\Pictures\banner.png'
+```
+
+Use single quotes, so that the backslashes stay as they are. A name without a folder is looked for next to `config.toml`. Without a picture that can be read, and in Safe Mode, the banner is purple.
 
 ### CustomRPC
 
@@ -81,6 +93,10 @@ button1_url = "https://example.com"
 - Pictures are links, or assets that you upload to an application of your own at [discord.com/developers](https://discord.com/developers/applications). Both need its `application_id`. For a link, pawcord asks Discord with your login to take the picture in, as Discord itself does for games. The login goes nowhere else and is not saved. The preview shows them while the plugin is on.
 - Changes reach Discord within 5 seconds, once Phoenix has said whether you are online. Otherwise they come with its next presence update.
 - If nothing shows, look into `pawcord.log`, and whether Discord shares your activity (Activity Privacy).
+
+### CSS Themes
+
+Put `.css` files into `%LocalAppData%\pawcord\themes` (**Themes Folder** under Themes in the settings opens it) and turn one on there, or with `css = "ocean.css"` in `[theme]`. New files show up by themselves, and a change counts as soon as you save it. One is on at a time; it goes over the built-in theme, and Quick CSS goes over it. What may be in them is the same as for Quick CSS.
 
 ### Quick CSS
 
@@ -185,7 +201,7 @@ Offsets are cached in `offsets-cache.json` keyed by PE header hash + `Resolution
 | Feature | Module | Support | Targets |
 |---|---|---|---|
 | Red deleted messages | `deleted.rs` | ✅ | Inline hooks: `push_message_text`, `message_run_colour`, `remove_message_now` |
-| Settings page (hidden page 16) | `page.rs` | ✅ | 23 targets: 4 hooked (`settings_page_allowed`, `settings_page_name`, `phoenix_page_render`, `phoenix_page_message`), 19 called |
+| Settings page (hidden page 16) | `page.rs` | ✅ | 24 targets: 4 hooked (`settings_page_allowed`, `settings_page_name`, `phoenix_page_render`, `phoenix_page_message`), 20 called; `ui_picture`, for your own banner, is optional |
 | Settings sidebar section | `sidebar.rs` | ✅ | 4 targets: `sidebar_logout_row` hooked; `sidebar_grow` called; 2 offset guards |
 | Native toasts | `toasts.rs` | 🚧 | 7 targets: `app_flush` hooked; `toast_new`, `toast_show`, `app_defer`, `toast_allocate` called; 2 optional window proc guards |
 

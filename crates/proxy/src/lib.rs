@@ -4,6 +4,7 @@
 //! other programs on this PC gain nothing by connecting to it.
 #![forbid(unsafe_code)]
 
+mod banner;
 mod codec;
 mod gateway;
 mod http_flow;
@@ -24,6 +25,7 @@ use pawcord_plugin_api::Plugin;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
+pub use banner::Banner;
 pub use upstream::Upstream;
 
 use http_flow::Flow;
@@ -36,6 +38,7 @@ pub struct Proxy {
     acceptor: TlsAcceptor,
     flow: Arc<Flow>,
     registry: Arc<Registry>,
+    banner: Banner,
 }
 
 #[derive(Clone)]
@@ -67,17 +70,24 @@ impl Proxy {
         upstream: Upstream,
     ) -> io::Result<Self> {
         let registry = Arc::new(Registry::new(plugins, &upstream));
+        let banner = Banner::default();
         Ok(Self {
             listener: TcpListener::bind(address).await?,
             acceptor: TlsAcceptor::from(tls::server_config(authority).map_err(io::Error::other)?),
-            flow: Arc::new(Flow::new(registry.clone(), upstream)),
+            flow: Arc::new(Flow::new(registry.clone(), upstream, banner.clone())),
             registry,
+            banner,
         })
     }
 
     /// Turns plugins on and off, also while the proxy runs. All are on at first.
     pub fn switches(&self) -> Switches {
         Switches(self.registry.clone())
+    }
+
+    /// The picture for the pawcord page, which can change while the proxy runs. There is none at first.
+    pub fn banner(&self) -> Banner {
+        self.banner.clone()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

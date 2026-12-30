@@ -122,6 +122,9 @@ pub struct Theme {
     pub brightness: Option<f32>,
     /// Single colours, by Phoenix's names. They go over everything else.
     pub colors: BTreeMap<String, Colour>,
+    /// The name of a file in the folder `themes`, whose colours go over all this. Like `quick_css`, it works while
+    /// Phoenix runs.
+    pub css: Option<String>,
     /// Whether `quick.css` goes over all this. Not for [`Theme::recolour`]: it works while Phoenix runs.
     pub quick_css: bool,
 }
@@ -186,13 +189,15 @@ impl Theme {
             accent: self.accent.or(accent.map(colour)),
             brightness: self.brightness.or(Some(brightness)),
             colors: self.colors.clone(),
+            css: None,
             quick_css: false,
         }
     }
 
-    /// Without the part that Phoenix needs no restart for.
+    /// Without the parts that Phoenix needs no restart for.
     pub fn before_start(&self) -> Self {
         Self {
+            css: None,
             quick_css: false,
             ..self.clone()
         }
@@ -395,8 +400,11 @@ mod tests {
 
     #[test]
     fn quick_css_is_nothing_for_the_start() {
-        assert_eq!(recoloured("[theme]\nquick_css = true").0, JSON);
-        let theme = Theme::from_config("[theme]\nquick_css = true").unwrap();
+        assert_eq!(
+            recoloured("[theme]\ncss = 'a.css'\nquick_css = true").0,
+            JSON
+        );
+        let theme = Theme::from_config("[theme]\ncss = 'a.css'\nquick_css = true").unwrap();
         assert!(theme.quick_css && theme.before_start() == Theme::default());
     }
 

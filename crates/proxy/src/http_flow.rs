@@ -14,6 +14,7 @@ use hyper_util::rt::TokioExecutor;
 use pawcord_plugin_api::{ApiRequest, Value, api_path, empty_response, hosts};
 
 use crate::BoxError;
+use crate::banner::Banner;
 use crate::gateway;
 use crate::registry::{HttpOutcome, Registry};
 use crate::upstream::{Resolver, Upstream};
@@ -38,11 +39,12 @@ const MAX_JSON: u64 = 256 << 20;
 pub struct Flow {
     pub registry: Arc<Registry>,
     pub upstream: Upstream,
+    banner: Banner,
     client: Client<HttpsConnector<HttpConnector<Resolver>>, Body>,
 }
 
 impl Flow {
-    pub fn new(registry: Arc<Registry>, upstream: Upstream) -> Self {
+    pub fn new(registry: Arc<Registry>, upstream: Upstream, banner: Banner) -> Self {
         let client = Client::builder(TokioExecutor::new())
             // Over HTTP/1.1, Cloudflare refuses names in small letters, as HTTP/2 has them.
             .http1_title_case_headers(true)
@@ -50,6 +52,7 @@ impl Flow {
         Self {
             registry,
             upstream,
+            banner,
             client,
         }
     }
@@ -67,6 +70,11 @@ impl Flow {
                     tracing::warn!(%error, "could not reach the gateway");
                     full(empty_response(StatusCode::BAD_GATEWAY))
                 }));
+        }
+        if hosts::is_cdn(&host)
+            && let Some(response) = self.banner.answer(request.uri().path())
+        {
+            return Ok(full(response));
         }
         let path = api_path(request.uri().path()).filter(|_| hosts::is_api(&host));
         let Some(path) = path.map(str::to_owned) else {

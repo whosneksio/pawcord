@@ -1,8 +1,8 @@
-//! What pawcord's window shows: the log, with the lines of user plugins marked as theirs, and a block about each
-//! start of Phoenix.
+//! What pawcord's window shows: the log, with the lines of user plugins marked as theirs, and a few lines about
+//! each start of Phoenix.
 
-use std::fmt::{self, Debug, Write as _};
-use std::io::{IsTerminal, Write as _};
+use std::fmt::{self, Debug};
+use std::io::IsTerminal;
 
 use pawcord_plugin_api::native::{NativeReport, NativeStatus, Source};
 use pawcord_scripting::{LOG_TARGET, plain};
@@ -19,7 +19,6 @@ use windows::Win32::System::Console::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 const DIM: &str = "2";
-const BOLD: &str = "1";
 const RED: &str = "31";
 const GREEN: &str = "32";
 const YELLOW: &str = "33";
@@ -58,12 +57,6 @@ pub fn colours() -> bool {
         GetConsoleMode(output, &mut mode).is_err()
             || SetConsoleMode(output, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING).is_ok()
     }
-}
-
-/// Writes to the window in one go, so that no line of the log comes between.
-pub fn show(text: &str) {
-    // Without a window there is no one to tell.
-    let _ = std::io::stdout().lock().write_all(text.as_bytes());
 }
 
 /// A line that a script wrote.
@@ -175,90 +168,87 @@ pub struct Active {
     pub failed: Vec<String>,
 }
 
-/// The block about one start of Phoenix.
-pub fn block(report: &NativeReport, active: &Active, colours: bool) -> String {
-    let paint = |code, text: String| Paint(colours, code, text);
-    let dim = |text: String| paint(DIM, text);
-    let head = |text: &str| paint(BOLD, format!("[{text}]"));
-    let mut out = String::new();
-    // Writing to a `String` can't fail.
-    let _ = writeln!(
-        out,
-        "\n{} {}",
-        head("pawcord"),
-        concat!("v", env!("CARGO_PKG_VERSION"))
-    );
-    let source = match report.source {
-        Some(Source::Cache) => " cache",
-        Some(Source::Scan) => " scan",
-        None => "",
-    };
-    let _ = writeln!(
-        out,
-        "{} {} base={} pid={} {}",
-        head("native"),
+/// Logs one start of Phoenix. Where each function is only matters for debugging.
+pub fn log_start(report: &NativeReport, active: &Active) {
+    tracing::info!(
+        pid = report.process,
+        build = %report.build,
+        "pawcord v{} is in {}",
+        env!("CARGO_PKG_VERSION"),
         report.program,
-        paint(CYAN, format!("{:#x}", report.base)),
-        report.process,
-        dim(format!(
-            "build={}{source} {} ms",
-            report.build, report.took_ms
-        )),
     );
+
+    tracing::debug!("{} is at {:#x}", report.program, report.base);
     let width = report.targets.iter().map(|t| t.name.len()).max();
     let width = width.unwrap_or_default();
     for target in &report.targets {
-        let (sign, status, code) = match target.status {
-            NativeStatus::Hooked => ('+', "hooked", GREEN),
-            NativeStatus::Resolved => ('+', "resolved", DIM),
-            NativeStatus::Fallback => ('~', "fallback", YELLOW),
-            NativeStatus::Disabled => ('-', "disabled", YELLOW),
-            NativeStatus::Missing => ('-', "missing", RED),
-        };
         let at = target
             .rva
             .map_or_else(|| "-".to_owned(), |at| format!("+{at:#010x}"));
         let size = target
             .size
-            .map_or_else(|| "(import)".to_owned(), |size| format!("({size:#x})"));
-        let _ = writeln!(
-            out,
-            "  {} {:<width$}  {}  {} {}",
-            paint(code, sign.to_string()),
-            target.name,
-            paint(CYAN, format!("{at:<11}")),
-            dim(format!("{size:<8}")),
-            paint(code, status.to_owned()),
+            .map_or_else(|| "import".to_owned(), |size| format!("{size:#x}"));
+        let status = status(target.status);
+        tracing::debug!("{:<width$}  {at:<11}  {size:<6}  {status}", target.name);
+    }
+
+    let counts: Vec<_> = [
+        NativeStatus::Hooked,
+        NativeStatus::Resolved,
+        NativeStatus::Fallback,
+        NativeStatus::Disabled,
+        NativeStatus::Missing,
+    ]
+    .into_iter()
+    .filter_map(|kind| {
+        let count = report.targets.iter().filter(|t| t.status == kind).count();
+        (count > 0).then(|| format!("{count} {}", status(kind)))
+    })
+    .collect();
+    if !counts.is_empty() {
+        let source = match report.source {
+            Some(Source::Cache) => "from cache, ",
+            Some(Source::Scan) => "from scan, ",
+            None => "",
+        };
+        tracing::info!(
+            "native functions: {} ({source}{} ms)",
+            counts.join(", "),
+            report.took_ms
         );
     }
-    let off = report
-        .off
-        .iter()
-        .map(|(feature, why)| format!("off: {feature} ({why})"));
-    for line in off.chain(report.note.clone()) {
-        let _ = writeln!(out, "  {} {line}", paint(YELLOW, "!".to_owned()));
+    for (feature, why) in &report.off {
+        tracing::warn!("native feature off: {feature} ({why})");
+    }
+    if let Some(note) = &report.note {
+        tracing::warn!("{note}");
     }
 
     let names = |names: &[String]| match names {
         [] => String::new(),
-        names => format!(" {}", dim(format!("({})", names.join(", ")))),
+        names => format!(" ({})", names.join(", ")),
     };
     let plural = if active.user.len() == 1 { "" } else { "s" };
-    let _ = write!(
-        out,
-        "{} {} built-in{}, {} user plugin{plural} active{}",
-        head("plugins"),
+    tracing::info!(
+        "plugins: {} built-in{}, {} user plugin{plural}{}",
         active.built_in.len(),
         names(&active.built_in),
         active.user.len(),
         names(&active.user),
     );
     if !active.failed.is_empty() {
-        let failed = format!("{} not running", active.failed.len());
-        let _ = write!(out, ", {}{}", paint(YELLOW, failed), names(&active.failed));
+        tracing::warn!("plugins not running: {}", active.failed.join(", "));
     }
-    out.push_str("\n\n");
-    out
+}
+
+fn status(status: NativeStatus) -> &'static str {
+    match status {
+        NativeStatus::Hooked => "hooked",
+        NativeStatus::Resolved => "resolved",
+        NativeStatus::Fallback => "fallback",
+        NativeStatus::Disabled => "disabled",
+        NativeStatus::Missing => "missing",
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +256,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use pawcord_plugin_api::native::NativeTarget;
+    use tracing_subscriber::filter::LevelFilter;
     use tracing_subscriber::layer::{Layer, SubscriberExt};
 
     use super::*;
@@ -311,40 +302,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_block_is_aligned() {
-        let active = Active {
-            built_in: vec!["NoTrack".into(), "SilentTyping".into()],
-            user: vec!["clear-urls".into()],
-            failed: vec!["raw".into()],
-        };
-        let version = env!("CARGO_PKG_VERSION");
-        let expected = format!(
-            "
-[pawcord] v{version}
-[native] Discord.exe base=0x7ff6a1200000 pid=14820 build=2a45 cache 160 ms
-  + ws2_32!connect      +0x0d3f1000  (import) hooked
-  + sidebar_logout_row  +0x002095c9  (0x128)  hooked
-  + ui_button_node      +0x0aed2b60  (0x5903) resolved
-  ~ optional            -            (0x10)   fallback
-  - gone                -            (0x187)  missing
-  ! off: red messages (gone is not in this Phoenix)
-[plugins] 2 built-in (NoTrack, SilentTyping), 1 user plugin active (clear-urls), 1 not running (raw)
-
-"
-        );
-        assert_eq!(block(&report(), &active, false), expected);
-        let scan = NativeReport {
-            source: Some(Source::Scan),
-            ..report()
-        };
-        assert!(block(&scan, &active, false).contains("build=2a45 scan 160 ms\n"));
-        // Colours change nothing else.
-        let coloured = block(&report(), &active, true);
-        assert!(coloured.contains("\x1b[32mhooked\x1b[0m"));
-        assert_eq!(plain(&coloured), expected);
-    }
-
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
 
@@ -373,6 +330,54 @@ mod tests {
             .with_ansi(colours)
             .event_format(WindowLines)
             .with_writer(move || sink.clone())
+    }
+
+    #[test]
+    fn a_start_is_logged() {
+        let active = Active {
+            built_in: vec!["NoTrack".into(), "SilentTyping".into()],
+            user: vec!["clear-urls".into()],
+            failed: vec!["raw".into()],
+        };
+        let logged = |report: &NativeReport, level: LevelFilter| {
+            let sink = Sink::default();
+            let subscriber =
+                tracing_subscriber::registry().with(layer(&sink, false).with_filter(level));
+            tracing::subscriber::with_default(subscriber, || log_start(report, &active));
+            // Without the times.
+            let text = sink.text();
+            text.lines().map(|line| line[9..].to_owned()).collect()
+        };
+        let head = format!(
+            " INFO pawcord v{} is in Discord.exe pid=14820 build=2a45",
+            env!("CARGO_PKG_VERSION")
+        );
+        let rest = [
+            " INFO native functions: 2 hooked, 1 resolved, 1 fallback, 1 missing (from cache, 160 ms)",
+            " WARN native feature off: red messages (gone is not in this Phoenix)",
+            " INFO plugins: 2 built-in (NoTrack, SilentTyping), 1 user plugin (clear-urls)",
+            " WARN plugins not running: raw",
+        ];
+        let addresses = [
+            "DEBUG Discord.exe is at 0x7ff6a1200000",
+            "DEBUG ws2_32!connect      +0x0d3f1000  import  hooked",
+            "DEBUG sidebar_logout_row  +0x002095c9  0x128   hooked",
+            "DEBUG ui_button_node      +0x0aed2b60  0x5903  resolved",
+            "DEBUG optional            -            0x10    fallback",
+            "DEBUG gone                -            0x187   missing",
+        ];
+        let info: Vec<String> = logged(&report(), LevelFilter::INFO);
+        assert_eq!(info, [&[head.as_str()], &rest[..]].concat());
+        let debug = logged(&report(), LevelFilter::DEBUG);
+        assert_eq!(
+            debug,
+            [&[head.as_str()], &addresses[..], &rest[..]].concat()
+        );
+        let scan = NativeReport {
+            source: Some(Source::Scan),
+            ..report()
+        };
+        assert!(logged(&scan, LevelFilter::INFO)[1].ends_with("(from scan, 160 ms)"));
     }
 
     #[test]

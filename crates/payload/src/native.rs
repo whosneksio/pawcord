@@ -18,7 +18,7 @@ use crate::tabs::{Part, Report};
 /// How the native parts went in, for the page.
 pub static REPORT: OnceLock<Report> = OnceLock::new();
 
-const CACHE_FILE: &str = "offsets-cache.json";
+const CACHE_FILE: &str = r"state\offsets-cache.json";
 /// What the functions looked like in the build that they were read from, to know them again in a later one. The
 /// test `the_shapes_are_up_to_date` writes it.
 const SHAPES: &str = include_str!("shapes.txt");

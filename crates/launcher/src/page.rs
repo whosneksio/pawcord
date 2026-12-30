@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use pawcord_plugin_api::catalog::PLUGINS;
+use pawcord_plugin_api::folders::{LOGS, THEMES};
 use pawcord_plugin_api::page::{Action, BrokenPlugin, PageState, UserPluginInfo, replace};
 use pawcord_plugin_api::theme::CONFIG_FILE;
 use pawcord_plugin_api::toast::{Level, Toast};
@@ -16,7 +17,11 @@ use time::OffsetDateTime;
 
 use crate::config;
 
-pub fn state(plugins: &UserPlugins, built_in: &[Arc<dyn Plugin>]) -> PageState {
+pub fn state(
+    plugins: &UserPlugins,
+    built_in: &[Arc<dyn Plugin>],
+    banner: Option<String>,
+) -> PageState {
     let info = |(id, manifest, status): (&str, Arc<Manifest>, _)| {
         let needs_unsafe_approval = matches!(status, Status::Blocked(_));
         let (settings, more) = plugins.settings(id);
@@ -49,6 +54,7 @@ pub fn state(plugins: &UserPlugins, built_in: &[Arc<dyn Plugin>]) -> PageState {
             .map(|plugin| plugin.pictures())
             .find(|pictures| pictures.iter().any(Option::is_some))
             .unwrap_or_default(),
+        banner,
     }
 }
 
@@ -62,12 +68,15 @@ pub fn act(action: Action, data: &Path) -> Result<()> {
         | Action::ReloadPlugins => {}
         // Not the program for .toml files, since many computers have none.
         Action::OpenConfig => open("notepad.exe", &data.join(CONFIG_FILE))?,
-        Action::OpenPlugins => {
-            let folder = data.join("plugins");
+        Action::OpenPlugins | Action::OpenThemes => {
+            let folder = data.join(match action {
+                Action::OpenThemes => THEMES,
+                _ => "plugins",
+            });
             std::fs::create_dir_all(&folder)?;
             open("explorer.exe", &folder)?;
         }
-        Action::OpenLogs => open("explorer.exe", data)?,
+        Action::OpenLogs => open("explorer.exe", &data.join(LOGS))?,
         // The Explorer opens it with the program that the user has for such files, or asks for one.
         Action::OpenQuickCss => open("explorer.exe", &quick_css(data)?)?,
         Action::ExportConfig => {
@@ -236,6 +245,7 @@ mod tests {
         let state = state(
             &pawcord_scripting::load(&data, &Default::default(), false),
             &[],
+            None,
         );
         std::fs::remove_dir_all(&data).unwrap();
         assert_eq!(state.plugins.len(), 1);
@@ -279,7 +289,7 @@ mod tests {
             injector: std::sync::Arc::new(Nowhere),
         };
         runtime.block_on(started[0].start(context)).unwrap();
-        let state = serde_json::to_value(state(&plugins, &[])).unwrap();
+        let state = serde_json::to_value(state(&plugins, &[], None)).unwrap();
         drop(plugins);
         std::fs::remove_dir_all(&data).unwrap();
         let raw = &state["plugins"][0];

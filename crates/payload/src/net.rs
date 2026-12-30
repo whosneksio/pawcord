@@ -2,7 +2,7 @@
 //!
 //! `connect` only sees an address, not the name it came from. So the names of those hosts resolve to an
 //! address nothing else uses, and `connect` recognizes it. The proxy learns the host from the TLS
-//! handshake.
+//! handshake. The hosts of [`reports`] are not found at all.
 
 use pawcord_hooks::{HookError, HookGuard};
 use pawcord_plugin_api::hosts;
@@ -13,7 +13,7 @@ use windows::Win32::Networking::WinSock::{
 };
 use windows::core::{PCSTR, s};
 
-use crate::{Import, STATE};
+use crate::{Import, STATE, reports};
 
 /// Loopback, so that even without the `connect` hook nothing could leave the computer.
 const STAND_IN: [u8; 4] = [127, 77, 0, 1];
@@ -78,6 +78,11 @@ unsafe fn redirect(name: *const SOCKADDR, len: i32) -> Option<SOCKADDR_IN> {
     Some(address)
 }
 
+enum Answer {
+    Proxy(ADDRINFOA),
+    NotFound,
+}
+
 /// # Safety
 /// As the real function.
 unsafe extern "system" fn getaddrinfo(
@@ -91,16 +96,24 @@ unsafe extern "system" fn getaddrinfo(
     let ours = GETADDRINFO_GUARD.run(|| {
         // SAFETY: null or a name with a zero at the end, as the real function wants.
         let host = (!node.is_null()).then(|| unsafe { node.as_bytes() })?;
-        let host = std::str::from_utf8(host)
-            .ok()
-            .filter(|host| hosts::is_routed(host))?;
+        let host = std::str::from_utf8(host).ok()?;
+        if reports::is_blocked(host) {
+            tracing::info!(host, "NoTrack keeps a crash report here");
+            return Some(Answer::NotFound);
+        }
+        if !hosts::is_routed(host) {
+            return None;
+        }
         tracing::info!(host, "through the proxy");
         // SAFETY: null or valid for the whole call.
-        Some(unsafe { hints.as_ref() }.copied().unwrap_or_default())
+        let hints = unsafe { hints.as_ref() }.copied().unwrap_or_default();
+        Some(Answer::Proxy(hints))
     });
-    let Some(Some(hints_now)) = ours else {
+    let hints_now = match ours.flatten() {
+        Some(Answer::Proxy(hints)) => hints,
+        Some(Answer::NotFound) => return WSAHOST_NOT_FOUND.0,
         // SAFETY: the caller's own arguments.
-        return unsafe { real(node, service, hints, result) };
+        None => return unsafe { real(node, service, hints, result) },
     };
     if hints_now.ai_family == i32::from(AF_INET6.0) {
         // An IPv6 address would go around the proxy, and there is none to give.

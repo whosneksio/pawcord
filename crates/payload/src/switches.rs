@@ -44,6 +44,8 @@ pub enum Switch {
     Preset(usize),
     /// Discord's own colours. Can only be turned on.
     NoPreset,
+    /// A theme of the user's, by the name of its file.
+    Css(&'static str),
     /// Whether `quick.css` counts.
     QuickCss,
     Debug,
@@ -91,6 +93,7 @@ impl States {
             Switch::Mine(id) => self.mine.contains(id),
             Switch::Preset(place) => self.preset == Some(place),
             Switch::NoPreset => self.preset.is_none(),
+            Switch::Css(file) => self.theme.css.as_deref() == Some(file),
             Switch::QuickCss => self.theme.quick_css,
             Switch::Debug => self.debug,
             Switch::UnsafePlugins => self.unsafe_plugins,
@@ -197,6 +200,12 @@ fn with(text: &str, switch: Switch, on: bool) -> Result<String, SwitchError> {
         // Off is also what a click on the default does when that is on.
         Switch::Preset(_) | Switch::NoPreset => {
             table(file.as_table_mut(), "theme", false)?.remove("preset");
+        }
+        Switch::Css(name) if on => {
+            put(table(file.as_table_mut(), "theme", false)?, "css", name);
+        }
+        Switch::Css(_) => {
+            table(file.as_table_mut(), "theme", false)?.remove("css");
         }
         Switch::QuickCss => {
             put(table(file.as_table_mut(), "theme", false)?, "quick_css", on);
@@ -602,6 +611,14 @@ mod tests {
         let off = with(&on, Switch::Mine("my-one"), false).unwrap();
         assert!(!States::of(&off).unwrap().is_on(Switch::Mine("my-one")));
 
+        let ocean = with(FILE, Switch::Css("ocean.css"), true).unwrap();
+        assert_eq!(ocean, format!("{FILE}css = \"ocean.css\"\n"));
+        assert!(States::of(&ocean).unwrap().is_on(Switch::Css("ocean.css")));
+        // There is only one at a time.
+        let moss = with(&ocean, Switch::Css("moss.css"), true).unwrap();
+        assert!(!States::of(&moss).unwrap().is_on(Switch::Css("ocean.css")));
+        assert_eq!(with(&moss, Switch::Css("moss.css"), false).unwrap(), FILE);
+
         let quick = with(FILE, Switch::QuickCss, true).unwrap();
         assert_eq!(quick, format!("{FILE}quick_css = true\n"));
         assert!(States::of(&quick).unwrap().is_on(Switch::QuickCss));
@@ -632,6 +649,7 @@ mod tests {
         assert!(!after(Switch::Mine("a"), true));
         assert!(!after(Switch::Debug, true));
         assert!(!after(Switch::QuickCss, true));
+        assert!(!after(Switch::Css("ocean.css"), true));
         assert!(after(Switch::Plugin(3), true));
         assert!(after(Switch::Preset(0), true));
         // Back as it was.
@@ -725,7 +743,7 @@ mod tests {
     #[test]
     fn a_value_is_edited_as_a_text() {
         let folder = std::env::temp_dir().join(format!("pawcord-edits-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        pawcord_plugin_api::folders::make(&folder).unwrap();
         let config = folder.join(CONFIG_FILE);
         let before = "# top\n[user-plugins.a]\n# tint\nc = \"red\" # wrong\nl = [1, 2]\n";
         std::fs::write(&config, before).unwrap();
@@ -773,7 +791,7 @@ mod tests {
     #[test]
     fn settings_of_a_plugin_are_turned_in_the_file() {
         let folder = std::env::temp_dir().join(format!("pawcord-turns-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        pawcord_plugin_api::folders::make(&folder).unwrap();
         let config = folder.join(CONFIG_FILE);
         let before = format!(
             "{FILE}\n[user-plugins.a]\nenabled = true\nallow_unsafe = true\nn = 5 # five\n"
@@ -819,7 +837,7 @@ mod tests {
     #[test]
     fn a_built_in_plugin_has_settings_in_its_own_table() {
         let folder = std::env::temp_dir().join(format!("pawcord-built-in-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        pawcord_plugin_api::folders::make(&folder).unwrap();
         let config = folder.join(CONFIG_FILE);
         std::fs::write(&config, "[plugins.CustomRPC]\nenabled = true\n").unwrap();
         let place = PLUGINS.iter().position(|p| p.name == "CustomRPC").unwrap();
@@ -856,7 +874,7 @@ mod tests {
     #[test]
     fn a_flip_reaches_the_file() {
         let folder = std::env::temp_dir().join(format!("pawcord-switches-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        pawcord_plugin_api::folders::make(&folder).unwrap();
         std::fs::write(folder.join(CONFIG_FILE), FILE).unwrap();
         let mut switches = Switches::new(&folder);
         assert!(switches.known().states.is_on(Switch::Plugin(0)));

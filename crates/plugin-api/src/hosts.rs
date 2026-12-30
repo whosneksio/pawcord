@@ -32,9 +32,15 @@ pub fn is_routed(host: &str) -> bool {
     is_api(host) || is_cdn(host) || is_gateway(host)
 }
 
+/// Where crash reports go. Not routed: the payload keeps Phoenix from it while NoTrack is on.
+pub fn is_sentry(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "sentry.io" || host.ends_with(".sentry.io")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_routed;
+    use super::{is_routed, is_sentry};
 
     #[test]
     fn only_the_listed_hosts() {
@@ -59,6 +65,16 @@ mod tests {
             "evildiscord.com",
         ] {
             assert!(!is_routed(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn the_hosts_of_sentry() {
+        for host in ["sentry.io", "o6.ingest.us.Sentry.io"] {
+            assert!(is_sentry(host) && !is_routed(host), "{host}");
+        }
+        for host in ["", "discord.com", "evilsentry.io", "sentry.io.example.com"] {
+            assert!(!is_sentry(host), "{host}");
         }
     }
 }

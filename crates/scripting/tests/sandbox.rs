@@ -631,7 +631,7 @@ async fn storage_survives_and_is_limited() {
     let bench = Bench::start(folder, "[user-plugins.t]\nenabled = true").await;
     bench.handle.reload("t");
     assert_eq!(bench.status("t"), Status::Running);
-    let file = bench.folder.0.join("plugin-data/t/storage.json");
+    let file = bench.folder.0.join("data/plugin-data/t/storage.json");
     let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(stored, json!({ "state": { "count": 2, "text": "\"ü\n" } }));
 

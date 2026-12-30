@@ -24,6 +24,7 @@ impl Folder {
         );
         let folder = std::env::temp_dir().join(name);
         std::fs::create_dir_all(folder.join("plugins")).unwrap();
+        pawcord_plugin_api::folders::make(&folder).unwrap();
         Self(folder)
     }
 

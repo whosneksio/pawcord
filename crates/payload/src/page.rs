@@ -185,6 +185,54 @@ const ICON_ONLY: u8 = 8;
 /// In it: the number of the icon before the text, or 0xffff.
 const BUTTON_ICON: usize = 0x23a;
 
+/// Phoenix's picture from a link, which it loads by itself. All that is not named here is 0, as Phoenix's own function
+/// for a picture from a link leaves it.
+#[repr(C)]
+struct RawPicture {
+    /// Among others the list of the same picture in other sizes, which is empty.
+    unused: [u64; 7],
+    /// Two texts that are not there.
+    texts: [[u8; 0x18]; 2],
+    link: Text,
+    /// 2 for none.
+    placeholder: [u8; 8],
+    /// Not used by one that fills its place.
+    size: [f32; 2],
+    round: f32,
+    /// By their places: how it fits (0x97), 0 to cover all and 1 to be seen whole; 2 for nothing (0x98); whether it
+    /// fills the element around it (0x9d).
+    flags: [u8; 0x14],
+}
+
+const _: () = {
+    assert!(size_of::<RawPicture>() == 0xa8);
+    assert!(std::mem::offset_of!(RawPicture, link) == 0x68);
+    assert!(std::mem::offset_of!(RawPicture, size) == 0x88);
+    assert!(std::mem::offset_of!(RawPicture, flags) == 0x94);
+};
+
+impl RawPicture {
+    /// Over all of the element around it, cut off where it is too long or too high.
+    fn covering(link: &'static str, round: f32) -> Self {
+        let mut none = [0; 0x18];
+        none[0] = 0xff;
+        let mut placeholder = [0; 8];
+        placeholder[4] = 2;
+        let mut flags = [0; 0x14];
+        flags[0x98 - 0x94] = 2;
+        flags[0x9d - 0x94] = 1;
+        Self {
+            unused: [0; 7],
+            texts: [none; 2],
+            link: Text::new(link),
+            placeholder,
+            size: [0.0; 2],
+            round,
+            flags,
+        }
+    }
+}
+
 /// Phoenix's text styles, for [`Parts::note`].
 const SMALL: u16 = 0x0f;
 const HEADING: u16 = 8;
@@ -199,6 +247,9 @@ pub mod style {
     pub const GAP: usize = 0x1b8;
     /// Four lengths: top, right, bottom and left.
     pub const PADDING: usize = 0x198;
+    /// What happens to what is larger than the element, across and down.
+    pub const OVERFLOW: usize = 0x270;
+    pub const HIDDEN: u8 = 2;
     pub const DISPLAY: usize = 0x277;
     pub const FLEX: u8 = 1;
     pub const DIRECTION: usize = 0x278;
@@ -377,6 +428,8 @@ struct Parts {
     /// The style of the element at this place, to be changed. May put another element there. Without it,
     /// the page has no banner and no grid.
     style: Option<unsafe extern "C-unwind" fn(*mut Node) -> *mut u8>,
+    /// Puts a picture into an element, and takes both over. Without it, the banner has its paws.
+    picture: Option<unsafe extern "C-unwind" fn(Node, *mut RawPicture) -> Node>,
     allocate: unsafe extern "C-unwind" fn(usize, usize) -> *mut c_void,
     redraw: unsafe extern "C-unwind" fn(*mut c_void, u32, u32),
     /// What Phoenix's `dyn Any` knows about a [`Message`].
@@ -501,6 +554,12 @@ pub fn targets() -> Vec<Target> {
         found("ui_button_row", 0x170, 0x6ecb_58f9_ee2a_e58d),
         found("ui_switch", 0x1219, 0x3036_1e18_489c_7446),
         found("app_redraw", 0x629, 0x6532_491b_58ca_8b97),
+        // Only for the user's own banner. We know the places in what it gets.
+        Target {
+            required: false,
+            tolerance: Tolerance::Exact,
+            ..found("ui_picture", 0x100, 0x68bc_0361_99b0_6646)
+        },
         allocate_target("allocate", FEATURE),
     ]
 }
@@ -590,6 +649,7 @@ impl Parts {
                 button_row: function(image, at("ui_button_row")?),
                 group: function(image, at("ui_group")?),
                 style: style.map(|at| function(image, at)),
+                picture: at("ui_picture").map(|at| function(image, at)),
                 allocate: function(image, at("allocate")?),
                 redraw: function(image, at("app_redraw")?),
                 message_type: image.address(message_type).cast(),
@@ -801,7 +861,9 @@ impl Parts {
                 Block::Title(text) => (self.title)(&Text::new(text), colours),
                 Block::Text(text) => (self.text)(&Text::new(text), colours),
                 Block::Note(tone, text) => self.coloured(SMALL, text, tone.colour(), colours),
-                Block::Banner(title, about) => self.banner(title, about, colours),
+                Block::Banner(title, about, picture) => {
+                    self.banner(title, about, *picture, colours)
+                }
                 Block::Card(card) => self.card(card, colours),
                 // Only in the window, which draws them itself.
                 Block::Inputs(_) => (self.node)(),
@@ -880,7 +942,13 @@ impl Parts {
 
     /// # Safety
     /// As [`Self::row`].
-    unsafe fn banner(&self, title: &'static str, about: &'static str, colours: *const u8) -> Node {
+    unsafe fn banner(
+        &self,
+        title: &'static str,
+        about: &'static str,
+        picture: Option<&'static str>,
+        colours: *const u8,
+    ) -> Node {
         // SAFETY: as above. The lengths are where `style` says.
         unsafe {
             if self.style.is_none() {
@@ -896,7 +964,25 @@ impl Parts {
             ];
             let mut banner = self.filled((self.node)(), BANNER, 8.0 * zoom);
             banner = self.sized(banner, &size);
-            for (right, top, scale, colour) in PAWS {
+            let picture = picture.zip(self.picture);
+            if let Some((link, add_picture)) = picture {
+                // The banner's own colour is seen until the picture is there, or if it never is.
+                let at = [
+                    (style::LEFT, pixels(0.0)),
+                    (style::TOP, pixels(0.0)),
+                    (style::WIDTH, Length::Part(1.0)),
+                    (style::HEIGHT, pixels(BANNER_HEIGHT)),
+                ];
+                let mut frame = self.placed((self.node)(), &at);
+                if let Some(style) = self.style {
+                    let overflow = style(&mut frame).add(style::OVERFLOW);
+                    overflow.cast::<[u8; 2]>().write([style::HIDDEN; 2]);
+                }
+                let mut picture = RawPicture::covering(link, 8.0);
+                banner = (self.add)(banner, add_picture(frame, &mut picture));
+            }
+            let paws = if picture.is_some() { &[][..] } else { &PAWS };
+            for &(right, top, scale, colour) in paws {
                 let at = [
                     (style::RIGHT, pixels(right)),
                     (style::TOP, pixels(top)),
@@ -916,7 +1002,7 @@ impl Parts {
                 }
                 banner = (self.add)(banner, paw);
             }
-            // Last, so that they are over the paws.
+            // Last, so that they are over the paws or the picture.
             let mut texts = self.stack(4);
             texts = (self.add)(texts, self.coloured(HEADING, title, 0xffffff, colours));
             texts = (self.add)(texts, self.coloured(SMALL, about, 0xe4e2ff, colours));
@@ -1123,8 +1209,8 @@ fn dialog_view() -> MutexGuard<'static, View> {
 /// What the window over the page shows: its title, the line below that, and the rest.
 pub fn dialog_content() -> Option<(&'static str, &'static str, Content)> {
     let view = *dialog_view();
-    let subject = view.plugin?;
     let mut shown = SHOWN.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    let subject = view.plugin?;
     let known = shown.known();
     let (title, about) = head(subject, &known)?;
     let content = Content::of_plugin(subject, view.asked, &known, form::is_on());

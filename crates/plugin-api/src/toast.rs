@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 /// The function that the payload has to hook to show any, as [`crate::native::NativeTarget::name`] has it.
 pub const TARGET: &str = "app_flush";
 /// Lines with a [`Toast`] each, as JSON.
-const FILE: &str = "toasts.jsonl";
+const FILE: &str = r"state\toasts.jsonl";
 /// In bytes. If nobody takes them, such as without the native part, no more are added.
 const LARGEST: u64 = 32 << 10;
 /// In characters.
@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn taken_once_and_never_too_many() {
         let folder = std::env::temp_dir().join(format!("pawcord-toasts-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        crate::folders::make(&folder).unwrap();
         assert_eq!(Toast::take(&folder), []);
         let toast = Toast::new(Level::Error, "a \"b\"");
         assert!(toast.clone().send(&folder).unwrap());

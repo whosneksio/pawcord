@@ -219,8 +219,8 @@ pub struct Card {
 
 #[derive(Debug)]
 pub enum Block {
-    /// The head of the page, with a name and a line about it.
-    Banner(&'static str, &'static str),
+    /// The head of the page, with a name, a line about it and the link to the user's picture behind them.
+    Banner(&'static str, &'static str, Option<&'static str>),
     Title(&'static str),
     Text(&'static str),
     /// A text in the colour of its tone.
@@ -283,6 +283,13 @@ const HINT: usize = 60;
 
 const FULL: &str = "There is no room for more. config.toml has switches for all of them.";
 
+/// So many of the user's themes have a switch, which leaves room for all else.
+const MOST_THEMES: usize = 100;
+const FULL_THEMES: &str =
+    "There is no room for more. Any other can be set in config.toml, as css below [theme].";
+const NOT_LIVE: &str =
+    "It does not work with this Discord. Backup & Diagnostics says what is missing.";
+
 impl Content {
     /// `bar` if the tabs have no rows of their own in the sidebar.
     pub fn new(tab: Tab, view: &View, known: &Known, report: &Report, bar: bool) -> Self {
@@ -301,7 +308,10 @@ impl Content {
         }
         if tab == Tab::General {
             let about = keep(&summary(known));
-            content.sections.push(vec![Block::Banner("pawcord", about)]);
+            // Not in Safe Mode, which has to work whatever the picture does to Phoenix.
+            let picture = known.page.banner.as_deref().filter(|_| !report.safe);
+            let banner = Block::Banner("pawcord", about, picture.map(keep));
+            content.sections.push(vec![banner]);
         }
         if report.safe && matches!(tab, Tab::General | Tab::Plugins) {
             content.safe_mode_banner();
@@ -1106,7 +1116,57 @@ impl Content {
             ));
         }
         self.sections.push(section);
+        self.css_themes(known, report);
         self.quick_css(known, report);
+    }
+
+    /// The files in the user's folder with themes.
+    fn css_themes(&mut self, known: &Known, report: &Report) {
+        let quick = &known.quick;
+        let chosen = known.states.theme.css.as_deref();
+        let mut section = vec![
+            Block::Title("Your Themes"),
+            Block::Text(
+                "CSS files from the folder themes. One at a time, over the theme above. They work at once, also when you save a file.",
+            ),
+        ];
+        let works = quick.live && !report.safe;
+        if works {
+            // One that is gone can still be turned off.
+            let gone = chosen.filter(|chosen| quick.themes.iter().all(|name| name != chosen));
+            let names = quick.themes.iter().map(String::as_str);
+            let rows: Vec<_> = gone
+                .into_iter()
+                .chain(names.take(MOST_THEMES))
+                .filter_map(|file| {
+                    let id = keep(&format!("theme-file-{file}"));
+                    let name = file.rsplit_once('.').map_or(file, |(name, _)| name);
+                    let switch = Switch::Css(keep_exact(file));
+                    self.switch(id, keep(name), keep(file), chosen == Some(file), switch)
+                })
+                .collect();
+            section.push(if rows.is_empty() {
+                Block::Text(
+                    "There are none yet. Put a .css file into the folder, and it shows up here.",
+                )
+            } else {
+                Block::Rows(rows)
+            });
+            if quick.themes.len() > MOST_THEMES {
+                section.push(Block::Text(FULL_THEMES));
+            }
+        }
+        let open = Act::Send(Action::OpenThemes);
+        let open = self.button("themes-open", "Themes Folder", false, open);
+        section.push(Block::Buttons(open.into_iter().collect()));
+        if report.safe {
+            section.push(Block::Note(Tone::Attention, "Not in Safe Mode."));
+        } else if !works {
+            section.push(Block::Note(Tone::Bad, NOT_LIVE));
+        } else if let Some((tone, line)) = &quick.theme_line {
+            section.push(Block::Note(*tone, keep(line)));
+        }
+        self.sections.push(section);
     }
 
     fn quick_css(&mut self, known: &Known, report: &Report) {
@@ -1140,9 +1200,7 @@ impl Content {
             let why = "Not in Safe Mode.";
             section.push(Block::Note(Tone::Attention, why));
         } else if !quick.live {
-            let why =
-                "It does not work with this Discord. Backup & Diagnostics says what is missing.";
-            section.push(Block::Note(Tone::Bad, why));
+            section.push(Block::Note(Tone::Bad, NOT_LIVE));
         } else if let Some((tone, line)) = &quick.line {
             section.push(Block::Note(*tone, keep(line)));
         }
@@ -2021,6 +2079,26 @@ mod tests {
     }
 
     #[test]
+    fn the_banner_has_the_users_picture_but_not_in_safe_mode() {
+        let mut known = known(0);
+        let picture = |known: &Known, safe| {
+            let report = Report {
+                safe,
+                ..Report::default()
+            };
+            let general = Content::new(Tab::General, &View::START, known, &report, false);
+            match general.sections[0][..] {
+                [Block::Banner(.., picture)] => picture,
+                _ => panic!("no banner"),
+            }
+        };
+        assert_eq!(picture(&known, false), None);
+        known.page.banner = Some("link".into());
+        assert_eq!(picture(&known, false), Some("link"));
+        assert_eq!(picture(&known, true), None);
+    }
+
+    #[test]
     fn allowed_unsafe_plugins_are_warned_about() {
         let mut known = known(0);
         let says = "Unsafe plugins are allowed";
@@ -2062,6 +2140,39 @@ mod tests {
         };
         let safe = Content::new(Tab::Themes, &View::START, &known, &report, false);
         assert!(texts(&safe).contains("Not in Safe Mode"));
+    }
+
+    #[test]
+    fn themes_of_the_user_have_switches() {
+        let mut known = known(0);
+        let shown = |known: &Known| {
+            let content = content(Tab::Themes, View::START, known);
+            (content.acts.clone(), texts(&content))
+        };
+        let flip = |name| Act::Flip(Switch::Css(name));
+        known.quick.live = true;
+        let (acts, text) = shown(&known);
+        assert!(acts.contains(&Act::Send(Action::OpenThemes)));
+        assert!(text.contains("There are none yet"), "{text}");
+
+        known.quick.themes = vec!["moss.css".into(), "ocean.css".into()];
+        known.quick.theme_line = Some((Tone::Good, "ocean.css: Applied (1 token)".into()));
+        // The file of this one is gone.
+        known.states.theme.css = Some("plum.css".into());
+        let (acts, text) = shown(&known);
+        for name in ["moss.css", "ocean.css", "plum.css"] {
+            assert!(acts.contains(&flip(name)), "{name}");
+        }
+        assert!(text.contains("ocean.css: Applied"), "{text}");
+        assert!(!text.contains("colours of your own, which"), "{text}");
+
+        // However many there are, the rest of the page has room.
+        known.quick.themes = (0..500).map(|n| format!("{n}.css")).collect();
+        let (acts, text) = shown(&known);
+        assert!(acts.contains(&Act::Flip(Switch::QuickCss)) && text.contains(FULL_THEMES));
+
+        known.quick.live = false;
+        assert!(!shown(&known).0.contains(&flip("plum.css")));
     }
 
     #[test]

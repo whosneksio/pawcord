@@ -19,7 +19,7 @@ use pawcord_plugin_api::{
     ApiRequest, DispatchEvent, GatewayAction, HttpAction, Interests, Plugin, PluginContext,
     PluginError, Route, Value, async_trait,
 };
-use pawcord_proxy::{Proxy, Switches, Upstream};
+use pawcord_proxy::{Banner, Proxy, Switches, Upstream};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use serde_json::json;
@@ -38,6 +38,7 @@ struct World {
     proxy: SocketAddr,
     trust_us: ClientConfig,
     switches: Switches,
+    banner: Banner,
     /// "METHOD host/path" of each request that got through.
     reached: Arc<Mutex<Vec<String>>>,
     sockets: mpsc::UnboundedReceiver<DiscordSocket>,
@@ -169,10 +170,12 @@ async fn world(plugins: Vec<Arc<dyn Plugin>>) -> World {
         .unwrap();
     let address = proxy.local_addr().unwrap();
     let switches = proxy.switches();
+    let banner = proxy.banner();
     tokio::spawn(proxy.run());
     World {
         proxy: address,
         switches,
+        banner,
         trust_us,
         reached,
         sockets,
@@ -304,6 +307,31 @@ async fn requests_pass_or_stay_here() {
         assert_eq!(picture.unwrap().status(), StatusCode::OK);
         assert_eq!(world.reached(), ["GET cdn.discordapp.com/icons/1/a.png"]);
     }
+}
+
+#[tokio::test]
+async fn our_folder_on_the_cdn_never_reaches_discord() {
+    let world = world(vec![]).await;
+    let file = std::env::temp_dir().join(format!("pawcord-proxy-{}.png", std::process::id()));
+    std::fs::write(&file, b"\x89PNG\r\n\x1a\n").unwrap();
+    world.banner.set(Some(file.clone()));
+    let link = world.banner.link().unwrap();
+    std::fs::remove_file(file).unwrap();
+    let path = link.strip_prefix("https://cdn.discordapp.com").unwrap();
+    let paths = [
+        (path, StatusCode::OK),
+        ("/pawcord/b", StatusCode::NOT_FOUND),
+    ];
+    for (path, status) in paths {
+        for http2 in [false, true] {
+            let answer = world
+                .ask(http2, Method::GET, "cdn.discordapp.com", path, "")
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), status);
+        }
+    }
+    assert!(world.reached().is_empty());
 }
 
 #[tokio::test]

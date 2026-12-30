@@ -18,7 +18,7 @@ const EPHEMERAL: u64 = 1 << 6;
 /// How often changes are saved, if they are at all.
 const SAVE: Duration = Duration::from_secs(2);
 /// In pawcord's folder.
-pub const SAVED_FILE: &str = "deleted-messages.bin";
+pub const SAVED_FILE: &str = r"data\deleted-messages.bin";
 const DAY: u64 = 24 * 60 * 60;
 
 /// Keeps deleted messages, and the earlier text of edited ones. Only these are saved, unless the user turns

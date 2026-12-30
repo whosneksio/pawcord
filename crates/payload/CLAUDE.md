@@ -8,6 +8,9 @@ Phoenix is still suspended. Order matters: `tls`, `net`, `respawn`, `theme::appl
 - `tls` and `net` are required; an error ends the setup. The others only log and go on.
 - IAT hooks: `crypt32` (chain, policy), `ws2_32` (`connect`, `getaddrinfo`), `kernel32!CreateProcessW`.
 - `respawn` injects the payload again when Phoenix restarts itself.
+- `reports` keeps crash reports from Sentry while NoTrack is on: `getaddrinfo` doesn't find `hosts::is_sentry`, and
+  `CreateProcessW` changes Sentry's address in a helper's environment (`SENTRY_DSN`, `HOOK_SENTRY_DSN`). The helper has it
+  until Phoenix restarts. `discord_clips.exe` has an address of its own inside, which is not covered.
 - `theme` rewrites Phoenix's colour JSON in `.rdata` before anything reads it.
 
 ## Native hooks (`native.rs`)
@@ -41,7 +44,7 @@ All struct offsets, message ids and hashes are for this build. After an update, 
 |---|---|---|
 | red deleted messages | `deleted.rs` | hooks `push_message_text`, `message_run_colour` |
 | your own deleted messages stay | `deleted.rs` | hook `remove_message_now` |
-| pawcord page in the settings | `page.rs` | 23: hooks `settings_page_allowed`, `settings_page_name`, `phoenix_page_render`, `phoenix_page_message`; 19 only called (`ui_*`, `app_redraw`, `allocate`) |
+| pawcord page in the settings | `page.rs` | 24: hooks `settings_page_allowed`, `settings_page_name`, `phoenix_page_render`, `phoenix_page_message`; 20 only called (`ui_*`, `app_redraw`, `allocate`); `ui_picture` is optional |
 | pawcord section in the sidebar | `sidebar.rs` | 4: hook `sidebar_logout_row`; `sidebar_grow` is called; `sidebar_render`, `sidebar_page_row` guard the offsets |
 | toasts | `toasts.rs` | 7: hook `app_flush`; `toast_new`, `toast_show`, `app_defer`, `toast_allocate` are called; `window_procedure`, `window_own_messages` are optional and vouch for `NUMBER` |
 | quick css | `quick.rs` | 8, only called: `quick_table`, `quick_theme`, `quick_derive`, `quick_drop_derived`, `quick_set_theme`, `quick_tell_parts`, `quick_tell_windows`, `quick_redraw`. Needs toasts |
@@ -86,6 +89,8 @@ Small `ui_*` functions have identical copies, so most are found by call site in 
 - `ui_note` takes any colour: colour 10, with the value 0xRRGGBBAA.
 - `find_style` reads the function for an element's style out of `ui_gap`; its offsets are in `mod style`. With it, `Parts::banner` draws the
   head of the General page from plain boxes, and `Parts::grid` gives buttons the same width. Without it, both are plainer.
+- The user's own banner is a `RawPicture`, which we fill as Phoenix's own function would: that one is too small to be found.
+  Its link leads to our proxy (`PageState::banner`). Safe Mode leaves it out.
 - `Button::icon` is one of Phoenix's icon numbers. Take one from a button of Phoenix's; the gear is 0x22a.
 - After the banner, the General page has a status: `Tone` gives notes and squares their colour. Red is for what does not work,
   yellow for a restart that is needed and Safe Mode. Its restart button takes two clicks (`Act::AskRestart`).

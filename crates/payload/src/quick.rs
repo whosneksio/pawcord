@@ -1,5 +1,5 @@
-//! Quick CSS: the user's own colours from `quick.css`, over the theme and while Phoenix runs. What may be in
-//! the file is up to [`pawcord_plugin_api::css`].
+//! The user's own colours while Phoenix runs: a theme from the folder `themes`, and over it Quick CSS, which is
+//! `quick.css`. What may be in these files is up to [`pawcord_plugin_api::css`].
 //!
 //! Phoenix keeps the colours of its themes in four tables, which it fills from its JSON when it first needs
 //! them. All it draws reads them there, or from something it worked out from them. So a thread of ours watches
@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime};
 
 use pawcord_hooks::{HookGuard, Resolved, Strategy, Target};
 use pawcord_plugin_api::css::{self, Mistake};
+use pawcord_plugin_api::folders::THEMES;
 use pawcord_plugin_api::page::{Action, replace};
 use pawcord_plugin_api::theme::{CONFIG_FILE, Colour, Palette, Theme, palettes};
 use pawcord_scanner::{Fingerprint, PeImage, Tolerance};
@@ -114,7 +115,7 @@ enum Order {
     Do(Box<dyn FnOnce() + Send>),
 }
 
-/// What is known about the file, for the page and the editor.
+/// What is known about the files, for the page and the editor.
 struct State {
     on: bool,
     text: String,
@@ -125,6 +126,10 @@ struct State {
     saving: bool,
     /// Whether Phoenix's tables were not as expected.
     refused: bool,
+    /// The files in the folder with themes.
+    themes: Vec<String>,
+    /// How it went with the one that is chosen.
+    theme_line: Option<(Tone, String)>,
 }
 
 /// About a file without mistakes.
@@ -132,6 +137,38 @@ struct State {
 struct Good {
     tokens: usize,
     unknown: BTreeSet<String>,
+}
+
+impl Good {
+    fn line(&self, on: bool) -> (Tone, String) {
+        let count = match self.tokens {
+            1 => "1 token".to_owned(),
+            tokens => format!("{tokens} tokens"),
+        };
+        let mut line = if on {
+            format!("Applied ({count})")
+        } else {
+            format!("Off ({count} in the file)")
+        };
+        if !self.unknown.is_empty() {
+            let mut names: Vec<_> = self
+                .unknown
+                .iter()
+                .take(3)
+                .map(|name| format!("--{name}"))
+                .collect();
+            if self.unknown.len() > names.len() {
+                names.push("others".to_owned());
+            }
+            line += &format!(". Discord has no {}", names.join(", "));
+        }
+        let tone = if on && self.unknown.is_empty() {
+            Tone::Good
+        } else {
+            Tone::Attention
+        };
+        (tone, line)
+    }
 }
 
 /// What the page has to know.
@@ -142,6 +179,8 @@ pub struct Shown {
     /// Whether there is an editor in Phoenix.
     pub editor: bool,
     pub line: Option<(Tone, String)>,
+    pub themes: Vec<String>,
+    pub theme_line: Option<(Tone, String)>,
 }
 
 impl State {
@@ -153,6 +192,8 @@ impl State {
             trouble: None,
             saving: false,
             refused: false,
+            themes: Vec::new(),
+            theme_line: None,
         }
     }
 
@@ -173,35 +214,7 @@ impl State {
                 format!("Mistake in {mistake}. The colours from before stay."),
             ),
             Err(mistake) => (Tone::Bad, format!("Mistake in {mistake}.")),
-            Ok(good) => {
-                let count = match good.tokens {
-                    1 => "1 token".to_owned(),
-                    tokens => format!("{tokens} tokens"),
-                };
-                let mut line = if self.on {
-                    format!("Applied ({count})")
-                } else {
-                    format!("Off ({count} in the file)")
-                };
-                if !good.unknown.is_empty() {
-                    let mut names: Vec<_> = good
-                        .unknown
-                        .iter()
-                        .take(3)
-                        .map(|name| format!("--{name}"))
-                        .collect();
-                    if good.unknown.len() > names.len() {
-                        names.push("others".to_owned());
-                    }
-                    line += &format!(". Discord has no {}", names.join(", "));
-                }
-                let tone = if self.on && good.unknown.is_empty() {
-                    Tone::Good
-                } else {
-                    Tone::Attention
-                };
-                (tone, line)
-            }
+            Ok(good) => good.line(self.on),
         })
     }
 }
@@ -215,10 +228,14 @@ fn pending() -> MutexGuard<'static, Option<Vec<Vec<Colour>>>> {
 }
 
 pub fn shown() -> Shown {
+    let editor = crate::editor::is_on();
+    let state = state();
     Shown {
         live: ORDERS.get().is_some(),
-        editor: crate::editor::is_on(),
-        line: state().line(),
+        editor,
+        line: state.line(),
+        themes: state.themes.clone(),
+        theme_line: state.theme_line.clone(),
     }
 }
 
@@ -380,15 +397,45 @@ fn stamp(file: &Path) -> Stamp {
     Some((about.modified().ok()?, about.len()))
 }
 
+/// How all files were at one time.
+#[derive(PartialEq)]
+struct Seen {
+    config: Stamp,
+    quick: Stamp,
+    themes: Vec<(String, Stamp)>,
+}
+
+/// The CSS files in this folder, by their names.
+fn themes_in(folder: &Path) -> Vec<(String, Stamp)> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut themes: Vec<_> = entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let is_css = path.extension()?.eq_ignore_ascii_case("css");
+            let name = path.file_name()?.to_str()?.to_owned();
+            (is_css && path.is_file()).then(|| (name, stamp(&path)))
+        })
+        .collect();
+    themes.sort();
+    themes
+}
+
 /// The thread that reads, checks and writes the files.
 struct Worker<'a> {
     folder: PathBuf,
     config: PathBuf,
     file: PathBuf,
+    themes: PathBuf,
     own: &'a [Palette],
-    seen: Option<[Stamp; 2]>,
-    /// From the last file without a mistake.
-    good: Vec<Vec<Colour>>,
+    seen: Option<Seen>,
+    /// The file of the theme that is chosen.
+    css: Option<String>,
+    /// Its name, and its colours when it had no mistake.
+    theme: Option<(String, Vec<Vec<Colour>>)>,
+    /// The last `quick.css` without a mistake.
+    quick: String,
     /// What Phoenix has, or gets next.
     sent: Vec<Vec<Colour>>,
 }
@@ -399,10 +446,13 @@ impl<'a> Worker<'a> {
         Self {
             config: folder.join(CONFIG_FILE),
             file: folder.join(css::FILE),
+            themes: folder.join(THEMES),
             folder,
             own,
             seen: None,
-            good: plain.clone(),
+            css: None,
+            theme: None,
+            quick: String::new(),
             sent: plain,
         }
     }
@@ -450,25 +500,40 @@ impl<'a> Worker<'a> {
     /// colours if Phoenix needs any.
     fn look(&mut self) -> bool {
         // Before they are read, so that a change meanwhile is seen the next time.
-        let now = [stamp(&self.config), stamp(&self.file)];
-        if self.seen == Some(now) {
+        let now = Seen {
+            config: stamp(&self.config),
+            quick: stamp(&self.file),
+            themes: themes_in(&self.themes),
+        };
+        if self.seen.as_ref() == Some(&now) {
             return false;
         }
+        let themes: Vec<_> = now.themes.iter().map(|(name, _)| name.clone()).collect();
         self.seen = Some(now);
         // With a mistake in the settings, all stays as it was.
         let theme = std::fs::read_to_string(&self.config)
             .ok()
             .and_then(|text| Theme::from_config(&text).ok());
+        let on = theme.as_ref().map(|theme| theme.quick_css);
+        if let Some(theme) = theme {
+            self.css = theme.css;
+        }
+        let theme_line = self.look_at_theme(&themes);
+        // Quick CSS goes over the theme.
+        let base: Vec<Palette> = match &self.theme {
+            Some((_, tables)) => self.own.iter().zip(tables).map(over).collect(),
+            None => self.own.to_vec(),
+        };
         let read = read(&self.file);
         let mut state = state();
-        if let Some(theme) = theme {
-            state.on = theme.quick_css;
-        }
+        state.on = on.unwrap_or(state.on);
+        state.themes = themes;
+        state.theme_line = theme_line;
         match read {
             Ok(text) => {
                 state.trouble = None;
-                state.checked = Some(compile(&text, self.own).map(|(good, tables)| {
-                    self.good = tables;
+                state.checked = Some(compile(&text, &base).map(|(good, _)| {
+                    self.quick.clone_from(&text);
                     good
                 }));
                 state.text = text;
@@ -480,17 +545,62 @@ impl<'a> Worker<'a> {
         }
         let on = state.on;
         drop(state);
-        let new = if on {
-            self.good.clone()
-        } else {
-            self.own.iter().map(plain).collect()
-        };
+        // One that was good once still is: another theme has other colours, but the same names.
+        let quick = if on { self.quick.as_str() } else { "" };
+        let new = compile(quick, &base)
+            .map_or_else(|_| base.iter().map(plain).collect(), |(_, tables)| tables);
         if new != self.sent {
-            tracing::info!(on, "new quick css colours");
+            tracing::info!(on, "new colours from css");
             self.sent.clone_from(&new);
             *pending() = Some(new);
         }
         true
+    }
+
+    /// Reads the theme that is chosen, if one is, and says how that went.
+    fn look_at_theme(&mut self, themes: &[String]) -> Option<(Tone, String)> {
+        let Some(name) = self.css.clone() else {
+            self.theme = None;
+            return None;
+        };
+        // Only a name from the folder, so the settings can't lead anywhere else.
+        if !themes.contains(&name) {
+            self.theme = None;
+            let line = format!("{name} is not in the folder themes.");
+            return Some((Tone::Bad, line));
+        }
+        let compiled = read(&self.themes.join(&name))
+            .map_err(|why| format!("Not read: {why}."))
+            .and_then(|text| {
+                compile(&text, self.own).map_err(|mistake| format!("Mistake in {mistake}."))
+            });
+        Some(match compiled {
+            Ok((good, tables)) => {
+                let (tone, line) = good.line(true);
+                let line = format!("{name}: {line}");
+                self.theme = Some((name, tables));
+                (tone, line)
+            }
+            Err(why) => {
+                tracing::warn!(theme = name, "{why}");
+                // Those of another theme would only confuse.
+                self.theme.take_if(|(old, _)| *old != name);
+                let stay = match self.theme {
+                    Some(_) => " The colours from before stay.",
+                    None => "",
+                };
+                (Tone::Bad, format!("{name}: {why}{stay}"))
+            }
+        })
+    }
+}
+
+/// The theme with other colours.
+fn over((own, table): (&Palette, &Vec<Colour>)) -> Palette {
+    let names = own.colours.iter().map(|(name, _)| name.clone());
+    Palette {
+        scheme: own.scheme,
+        colours: names.zip(table.iter().copied()).collect(),
     }
 }
 
@@ -499,7 +609,7 @@ fn plain(palette: &Palette) -> Vec<Colour> {
 }
 
 fn too_large() -> String {
-    format!("{} is larger than {} KB", css::FILE, css::MAX_SIZE >> 10)
+    format!("the file is larger than {} KB", css::MAX_SIZE >> 10)
 }
 
 /// A file that isn't there is an empty one.
@@ -787,6 +897,52 @@ mod tests {
         worker.save("", false).unwrap();
         let long = " ".repeat(css::MAX_SIZE + 1);
         assert!(worker.save(&long, true).unwrap_err().contains("256 KB"));
+
+        // A theme is found, chosen and followed. Quick CSS goes over it.
+        let theme = |name: &str, text: &str| {
+            std::fs::create_dir_all(folder.join(THEMES)).unwrap();
+            std::fs::write(folder.join(THEMES).join(name), text).unwrap();
+        };
+        let told = || state().theme_line.clone();
+        std::fs::write(&config, "port = 0").unwrap();
+        worker.look();
+        changed();
+        theme("notes.txt", "");
+        theme("b.css", "oh");
+        theme("a.css", ":root { --background: #333; --text: #444444 }");
+        assert!(worker.look() && !worker.look());
+        assert_eq!((changed(), told()), (None, None));
+        assert_eq!(state().themes, ["a.css", "b.css"]);
+        std::fs::write(&config, "[theme]\ncss = 'a.css'").unwrap();
+        assert!(worker.look());
+        assert_eq!(changed(), Some([0x33, 0x33, 0x33, 0xff]));
+        let applied = "a.css: Applied (2 tokens)".to_owned();
+        assert_eq!(told(), Some((Tone::Good, applied)));
+        theme("a.css", ":root { --background: #55555555 }");
+        assert!(worker.look());
+        assert_eq!(changed(), Some([0x55; 4]));
+        worker
+            .save(":root { --border: var(--background) }", true)
+            .unwrap();
+        assert!(worker.look());
+        let tables = pending().take().unwrap();
+        assert_eq!(tables[0][..2], [Colour([0x55; 4]); 2]);
+
+        // A mistake in it keeps its colours, but not those of another theme.
+        theme("a.css", ":root {");
+        assert!(worker.look());
+        assert_eq!(changed(), None);
+        assert!(told().unwrap().1.ends_with("The colours from before stay."));
+        std::fs::write(&config, "[theme]\ncss = 'b.css'").unwrap();
+        assert!(worker.look());
+        assert_eq!(changed(), Some([1, 0, 0, 0xff]));
+        assert!(told().unwrap().1.starts_with("b.css: Mistake in line 1"));
+
+        // No name leads out of the folder.
+        std::fs::write(&config, "[theme]\ncss = '../quick.css'").unwrap();
+        assert!(worker.look());
+        assert!(told().unwrap().1.contains("not in the folder"));
+        assert_eq!(changed(), None);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

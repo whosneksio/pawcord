@@ -5,6 +5,7 @@
 pub mod bridge;
 pub mod catalog;
 pub mod css;
+pub mod folders;
 pub mod hosts;
 pub mod native;
 pub mod page;

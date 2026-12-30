@@ -11,7 +11,7 @@ use pawcord_plugin_api::bridge::Mode;
 use pawcord_plugin_api::page::replace;
 
 /// Bad starts in a row, as a number, in pawcord's folder.
-const FILE: &str = "unclean-starts";
+const FILE: &str = r"state\unclean-starts";
 /// So many lead to Safe Mode.
 pub const LIMIT: u32 = 2;
 /// How long Phoenix has to answer for a good start.
@@ -205,7 +205,7 @@ mod tests {
         fn new(name: &str) -> Self {
             let name = format!("pawcord-safe-{name}-{}", std::process::id());
             let folder = std::env::temp_dir().join(name);
-            std::fs::create_dir_all(&folder).unwrap();
+            pawcord_plugin_api::folders::make(&folder).unwrap();
             Self(folder)
         }
 

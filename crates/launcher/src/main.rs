@@ -16,15 +16,16 @@ use pawcord_launcher::process::{
     running,
 };
 use pawcord_launcher::safe_mode::{News, POLL, Pulse, Watchdog};
-use pawcord_launcher::{config, console, dev, install, page, store};
+use pawcord_launcher::{config, console, dev, install, layout, page, store, window};
 use pawcord_plugin_api::bridge::{Mode, Settings};
 use pawcord_plugin_api::catalog::PLUGINS;
+use pawcord_plugin_api::folders::{self, DATA, LOG_FILE, LOGS, STATE};
 use pawcord_plugin_api::native::{NativeReport, NativeStatus};
 use pawcord_plugin_api::page::{Action, STATE_FILE, replace};
 use pawcord_plugin_api::theme::CONFIG_FILE;
 use pawcord_plugin_api::toast::{self, Level, Toast};
 use pawcord_plugin_api::{Plugin, PluginConfig};
-use pawcord_proxy::{Proxy, Switches, Upstream};
+use pawcord_proxy::{Banner, Proxy, Switches, Upstream};
 use pawcord_scripting::replay::{REPLAY_FILE, Recorder};
 use pawcord_scripting::{LOG_TARGET, Status, UserPlugins};
 use tokio::signal::windows::{CtrlBreak, CtrlC, CtrlClose, ctrl_break, ctrl_c, ctrl_close};
@@ -99,7 +100,15 @@ fn parse(mut words: impl Iterator<Item = OsString>) -> Result<Options> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
+    if let Err(error) = choose().await {
+        eprintln!("Error: {error:?}");
+        window::wait();
+        std::process::exit(1);
+    }
+}
+
+async fn choose() -> Result<()> {
     let mut words = std::env::args_os().skip(1).peekable();
     match words.peek().and_then(|word| word.to_str()) {
         Some("dev") => return dev::main(words.skip(1)).await,
@@ -161,7 +170,7 @@ async fn run(options: Options) -> Result<()> {
         Some(folder) => std::path::absolute(folder)?,
         None => local()?.join("pawcord"),
     };
-    std::fs::create_dir_all(&data).with_context(|| format!("could not make {}", data.display()))?;
+    folders::make(&data).with_context(|| format!("could not make {}", data.display()))?;
     let config_file = data.join(CONFIG_FILE);
     let config = config::load(&config_file)?;
     let chosen = options.exe.or(config.phoenix);
@@ -185,11 +194,22 @@ async fn run(options: Options) -> Result<()> {
     };
 
     // Not earlier: a second pawcord that ends above must not empty the log of the first.
+    let stayed = layout::tidy(&data)?;
     let colours = console::colours();
-    let level = start_log(&data.join("pawcord.log"), config.general.debug, colours)?;
+    let log = data.join(LOGS).join(LOG_FILE);
+    let level = start_log(&log, config.general.debug, colours)?;
+    for name in stayed {
+        tracing::warn!(
+            "{name} from an earlier version is still in {}",
+            data.display()
+        );
+    }
 
-    let certificate = data.join("ca.der");
-    let authority = Arc::new(store::authority(&certificate, &data.join("ca.key"))?);
+    let certificate = data.join(DATA).join("ca.der");
+    let authority = Arc::new(store::authority(
+        &certificate,
+        &data.join(DATA).join("ca.key"),
+    )?);
     let vault: SharedVault = Arc::new(store::SealedFile(data.join(SAVED_FILE)));
     let plugins =
         pawcord_builtin::all(&config.plugins, Some(&vault)).map_err(|error| anyhow!(error))?;
@@ -222,10 +242,12 @@ async fn run(options: Options) -> Result<()> {
     for (name, on) in &states {
         switches.set(name, *on);
     }
+    let banner = proxy.banner();
+    banner.set(config.general.banner_in(&data));
     let settings = Settings {
         port: proxy.local_addr()?.port(),
         ca: certificate,
-        log: data.join("payload.log"),
+        log: data.join(LOGS).join("payload.log"),
         state: data,
         mode: Mode::Normal,
     };
@@ -279,6 +301,7 @@ async fn run(options: Options) -> Result<()> {
         switches.clone(),
         built_in.clone(),
         level,
+        banner.clone(),
     ));
     let (restart, restarts) = mpsc::channel(1);
     let folder = client.settings.state.clone();
@@ -287,7 +310,7 @@ async fn run(options: Options) -> Result<()> {
         switches: switches.clone(),
         before: ours,
     };
-    let window = Window { switches, colours };
+    let window = Window { switches, banner };
     tokio::spawn(serve_page(folder, mine, built_in, restart, window));
     let watch = watch(started, client, restarts, options.pid.is_none());
     tokio::select! {
@@ -301,7 +324,7 @@ async fn run(options: Options) -> Result<()> {
 /// Holds the folder for this pawcord until it ends, however that happens. `None` if another one has it.
 fn only_one(data: &Path) -> Result<Option<File>> {
     const SHARING_VIOLATION: i32 = 32;
-    let file = data.join("pawcord.lock");
+    let file = data.join(STATE).join("pawcord.lock");
     match File::options()
         .create(true)
         .write(true)
@@ -330,6 +353,9 @@ async fn end_with_window(
         _ = close.recv() => {}
         _ = c.recv() => {}
         _ = pause.recv() => {}
+    }
+    if window::waits() {
+        std::process::exit(1);
     }
     tracing::info!("closing Phoenix too");
     // Another version that Phoenix or a restart went to in the meantime counts as the same client.
@@ -450,13 +476,13 @@ impl Client {
     }
 }
 
-/// How long the block about a start of Phoenix waits for the plugins it lists.
+/// How long the log about a start of Phoenix waits for the plugins it lists.
 const PLUGINS_START: Duration = Duration::from_secs(3);
 
 /// Shows what the payload did to each Phoenix, also to one that Phoenix started itself.
 struct Window {
     switches: Switches,
-    colours: bool,
+    banner: Banner,
 }
 
 impl Window {
@@ -476,7 +502,7 @@ impl Window {
                 Status::Off => {}
             }
         }
-        console::show(&console::block(report, &active, self.colours));
+        console::log_start(report, &active);
         let shows_toasts = |target: &pawcord_plugin_api::native::NativeTarget| {
             target.name == toast::TARGET && target.status == NativeStatus::Hooked
         };
@@ -575,7 +601,7 @@ async fn serve_page(
                 tracing::warn!(?action, "a button of the page did not work: {error:#}");
             }
         }
-        let now = page::state(plugins, &built_in);
+        let now = page::state(plugins, &built_in, window.banner.link());
         if last.as_ref() != Some(&now) {
             let written = serde_json::to_vec(&now)
                 .map_err(std::io::Error::from)
@@ -596,6 +622,7 @@ async fn follow(
     switches: Switches,
     built_in: Vec<Arc<dyn Plugin>>,
     level: LogLevel,
+    banner: Banner,
 ) {
     let default = PluginConfig::default();
     let mut last = None;
@@ -612,6 +639,8 @@ async fn follow(
                     if let Some(level) = &level {
                         let _ = level.reload(filter(config.general.debug));
                     }
+                    let folder = file.parent().unwrap_or(Path::new(""));
+                    banner.set(config.general.banner_in(folder));
                     for (plugin, on) in plugins {
                         if switches.set(plugin.name(), on) {
                             let state = if on { "on" } else { "off" };
@@ -641,6 +670,10 @@ async fn watch(
     mut restarts: mpsc::Receiver<Action>,
     mut counts: bool,
 ) -> Result<()> {
+    /// An end with an error this soon counts as a start that failed.
+    const START: Duration = Duration::from_secs(60);
+    let mut started_at = Instant::now();
+    let mut failed = false;
     let mut last_seen = Instant::now();
     let mut last_poll = Instant::now();
     while last_seen.elapsed() < GRACE {
@@ -652,6 +685,8 @@ async fn watch(
                 (client, started)
             })
             .await?;
+            started_at = Instant::now();
+            failed = started.is_err();
             first = started.unwrap_or_else(|error| {
                 tracing::error!("Phoenix did not restart: {error:#}");
                 None
@@ -668,11 +703,15 @@ async fn watch(
                 lock(&client.watchdog).end();
             } else {
                 lock(&client.watchdog).crash();
+                if started_at.elapsed() < START {
+                    failed = true;
+                }
                 tracing::warn!(code = format!("{code:#x}"), "Phoenix ended with an error");
             }
         }
         let processes = running(&client.phoenix)?;
         if !processes.is_empty() {
+            failed = false;
             last_seen = Instant::now();
         }
         if !counts || last_poll.elapsed() < POLL {
@@ -684,7 +723,7 @@ async fn watch(
             match watchdog.poll(pulse(&processes), Instant::now()) {
                 Some(News::Frozen) => tracing::warn!("Phoenix does not answer any more"),
                 Some(News::AnswersAgain) => tracing::info!("Phoenix answers again"),
-                Some(News::Healthy) => tracing::debug!("this start of Phoenix was a good one"),
+                Some(News::Healthy) => tracing::debug!("Phoenix answers healthily"),
                 None => {}
             }
         } else if first.is_none() {
@@ -694,9 +733,13 @@ async fn watch(
                 .find(|id| pulse(&[**id]) != Pulse::NoWindow);
             first = with_window.and_then(|id| Running::open(*id));
             if first.is_some() {
+                started_at = Instant::now();
                 watchdog.go_on();
             }
         }
+    }
+    if failed {
+        bail!("Phoenix did not start");
     }
     Ok(())
 }

@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pawcord_cert::{CertAuthority, crypto_provider};
-use pawcord_launcher::console::{Active, block};
 use pawcord_launcher::process::{Suspended, running};
 use pawcord_plugin_api::bridge::{Mode, Settings};
 use pawcord_plugin_api::native::{NativeReport, NativeStatus, Source};
@@ -67,6 +66,17 @@ fn pretend_phoenix() {
         Ok(answer) => answer,
         Err(error) => format!("error: {error}"),
     };
+    // The log shows that it was the hook that did not find it.
+    assert!(("o1.ingest.sentry.io", 443).to_socket_addrs().is_err());
+    let helper = |command: &mut Command| {
+        let output = command.args(["/c", "echo %SENTRY_DSN%"]).output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let address = "https://a1@o1.ingest.sentry.io/45";
+    assert_eq!(
+        helper(Command::new("cmd").env("SENTRY_DSN", address)),
+        "https://a1@127.0.0.1:1/45"
+    );
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -97,7 +107,7 @@ fn waiting_phoenix() {
 #[test]
 fn phoenix_starts_again_with_pawcord_and_ends_with_it() {
     let folder = std::env::temp_dir().join(format!("pawcord-close-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    pawcord_plugin_api::folders::make(&folder).unwrap();
     // A copy, since pawcord ends every process of the program that it is given.
     let phoenix = folder.join("waits.exe");
     std::fs::copy(std::env::current_exe().unwrap(), &phoenix).unwrap();
@@ -124,7 +134,7 @@ fn phoenix_starts_again_with_pawcord_and_ends_with_it() {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
-    let log = folder.join("data").join("pawcord.log");
+    let log = folder.join(r"data\logs\pawcord.log");
     wait("no start", &mut || {
         std::fs::read_to_string(&log).is_ok_and(|log| log.contains("Phoenix runs with pawcord"))
     });
@@ -138,7 +148,7 @@ fn phoenix_starts_again_with_pawcord_and_ends_with_it() {
         let now = running(&phoenix).unwrap();
         now.len() == 1 && now != first
     });
-    let restarted = || std::fs::read_to_string(folder.join("data").join("payload.log")).unwrap();
+    let restarted = || std::fs::read_to_string(folder.join(r"data\logs\payload.log")).unwrap();
     wait("not injected again", &mut || {
         restarted().matches("pawcord is in").count() == 2
     });
@@ -154,7 +164,7 @@ fn phoenix_starts_again_with_pawcord_and_ends_with_it() {
     });
     assert_eq!(code.unwrap().code(), Some(0));
     assert!(running(&phoenix).unwrap().is_empty());
-    let bad_starts = std::fs::read_to_string(folder.join("data").join("unclean-starts"));
+    let bad_starts = std::fs::read_to_string(folder.join(r"data\state\unclean-starts"));
     assert_eq!(bad_starts.unwrap(), "0");
 
     // Nothing of pawcord is left in the next one.
@@ -254,7 +264,7 @@ struct Setup {
 impl Setup {
     fn new(name: &str, port: u16, ca: &[u8]) -> Self {
         let folder = std::env::temp_dir().join(format!("pawcord ü {name} {}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        pawcord_plugin_api::folders::make(&folder).unwrap();
         let settings = Settings {
             port,
             ca: folder.join("ca.der"),
@@ -296,7 +306,7 @@ async fn a_new_process_and_its_restarts_go_through_the_proxy() {
         .unwrap_or_else(|e| panic!("{e:#}\n{}", log()));
     assert!(!report.exists(), "it ran before it was let go");
     let shown = NativeReport::take(&setup.folder).unwrap();
-    println!("{}", block(&shown, &Active::default(), false));
+    println!("{shown:#?}");
     assert_eq!(shown.process, suspended.id());
     assert_ne!(shown.base, 0);
     let (imports, functions) = shown.targets.split_at(5);
@@ -342,6 +352,10 @@ async fn a_new_process_and_its_restarts_go_through_the_proxy() {
         log()
     );
     assert_eq!(code, 0);
+    for kept in ["a crash report here", "the crash reports of a helper here"] {
+        let line = format!("NoTrack keeps {kept}");
+        assert_eq!(log().matches(&line).count(), 3, "{line}\n{}", log());
+    }
     std::fs::remove_dir_all(&setup.folder).unwrap();
 }
 

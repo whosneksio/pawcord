@@ -26,6 +26,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
+use pawcord_plugin_api::folders::DATA;
 use pawcord_plugin_api::page::{ALLOW_UNSAFE_PLUGINS, GENERAL, SettingInfo, USER_PLUGINS};
 use pawcord_plugin_api::{Plugin, PluginConfig};
 
@@ -158,7 +159,7 @@ fn load_folders(
                     folder,
                     Places {
                         home: data.to_owned(),
-                        storage: data.join("plugin-data").join(&manifest.id),
+                        storage: data.join(DATA).join("plugin-data").join(&manifest.id),
                     },
                     shared.clone(),
                     manifest,

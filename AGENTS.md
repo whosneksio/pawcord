@@ -63,9 +63,12 @@ Run from the workspace root.
 
 **Network**
 - `hosts.rs` is the only list of routed hosts, used by both sides. Voice and the updater are left out on purpose.
+  Sentry isn't routed either: the payload blocks it while NoTrack is on (`payload/src/reports.rs`).
 - `tls.rs` forgives only an unknown root and missing revocation data, only for our exact CA and routed hosts.
 - `Hub` keeps the headers of Phoenix's last login in memory for one request only: `external_asset`, for the links to
   pictures of `CustomRPC`. No plugin gets to see them. Don't offer it to scripts.
+- `Banner` answers `cdn.discordapp.com/pawcord/…` with the picture of `[general] banner`. Nothing below that path is ever
+  sent to Discord.
 - `CustomRPC` adds to Phoenix's own login (op 2) and presence (op 3). `Registry` keeps the last op 3 as it was before the
   plugins; `EventInjector::refresh_presence` sends it through them again, at most every 5 s.
 - Plugins get only what `Interests` names. `on_dispatch` blocks the gateway; anything that waits uses `Defer`.
@@ -107,6 +110,8 @@ Run from the workspace root.
 - All selectors count the same, so the last rule wins. Dark, Darker and Midnight are `.theme-dark`. The media query
   follows Discord's theme, not that of Windows.
 - After a mistake, the last good colours stay. `[theme] quick_css` needs no restart: compare `Theme::before_start`.
+- `[theme] css` names one file in the folder `themes`. `quick.rs` lists that folder, compiles the file over Phoenix's palettes and
+  `quick.css` over the result. Only names from the listing are opened, so the setting can't lead out of the folder.
 - Without the editor's functions, the button "Edit Quick CSS" is gone and settings of plugins open `config.toml`; the file is still followed.
 
 **Toasts** (`plugin-api/src/toast.rs`, `payload/src/toasts.rs`)
@@ -120,31 +125,34 @@ All in `%LocalAppData%\pawcord`, or the folder given with `--data`.
 | File | Written by | Purpose |
 |---|---|---|
 | `config.toml` | launcher (template), page, user | All settings |
-| `page-state.json` | launcher | User plugins, their problems, their settings with values, and links to the pictures of CustomRPC, for the page |
-| `page-requests.txt` | payload | One `Action` word per line; launcher polls every 200 ms |
+| `state\page-state.json` | launcher | User plugins, their problems, their settings with values, and links to the pictures of CustomRPC and the banner, for the page |
+| `state\page-requests.txt` | payload | One `Action` word per line; launcher polls every 200 ms |
 | `quick.css` | user, editor in Phoenix, launcher (template) | The user's own colours; payload looks at it every 250 ms |
-| `native-report.json` | payload | What was hooked, once per start; launcher takes it |
-| `offsets-cache.json` | payload | Function addresses; only for the same build (hash of the PE headers) and the same targets (`ResolutionPlan::key`) |
-| `unclean-starts` | launcher | Bad starts in a row, for Safe Mode |
-| `toasts.jsonl` | launcher, user plugins | One `Toast` per line; payload polls every 250 ms and takes them |
-| `pawcord.lock` | launcher | Held open while it runs; a second `pawcord.exe` only requests a restart |
-| `pawcord.log`, `payload.log` | launcher, payload | Logs of the last run |
-| `deleted-messages.bin` | launcher | MessageLogger, unless `persist = false`; encrypted with DPAPI |
-| `ca.der`, `ca.key` | launcher | CA; the key is encrypted with DPAPI |
+| `themes\*.css` | user | Themes of the user's own; payload looks at them every 250 ms |
+| `state\native-report.json` | payload | What was hooked, once per start; launcher takes it |
+| `state\offsets-cache.json` | payload | Function addresses; only for the same build (hash of the PE headers) and the same targets (`ResolutionPlan::key`) |
+| `state\unclean-starts` | launcher | Bad starts in a row, for Safe Mode |
+| `state\toasts.jsonl` | launcher, user plugins | One `Toast` per line; payload polls every 250 ms and takes them |
+| `state\pawcord.lock` | launcher | Held open while it runs; a second `pawcord.exe` only requests a restart |
+| `logs\pawcord.log`, `logs\payload.log` | launcher, payload | Logs of the last run |
+| `data\deleted-messages.bin` | launcher | MessageLogger, unless `persist = false`; encrypted with DPAPI |
+| `data\ca.der`, `data\ca.key` | launcher | CA; the key is encrypted with DPAPI |
 | `plugins\<id>\installed-from.toml` | `pawcord install` | Repository and commit |
-| `plugins\<id>`, `plugin-data\<id>`, `backups\` | user, user plugins, launcher | Scripts, their storage, config copies |
+| `plugins\<id>`, `data\plugin-data\<id>`, `backups\` | user, user plugins, launcher | Scripts, their storage, config copies |
 
+- `plugin-api/src/folders.rs` has the folders. `launcher/src/layout.rs` moves the files of earlier versions, which had no `data`,
+  `logs` and `state`, once at the start. Only `state` and `logs` may be deleted without losing anything.
 - Requests are fixed words, so a line can never name a file or program. Keep it that way.
 - Shared files are replaced in one step (`page::replace`), and taken by renaming them first.
 
-`config.toml` holds `port`, `phoenix`, `[general]` (`debug`, `allow_unsafe_plugins`), `[plugins.<Name>]`,
+`config.toml` holds `port`, `phoenix`, `[general]` (`debug`, `allow_unsafe_plugins`, `banner`), `[plugins.<Name>]`,
 `[user-plugins.<id>]`, `[theme]` and `[theme.colors]`.
 - Unknown keys are errors at the top level and in `[general]`. `TEMPLATE` in `launcher/src/config.rs` must match
   the defaults; a test checks it.
 - Three readers: `launcher/src/config.rs`, `scripting/src/lib.rs`, and the payload (`switches.rs`, `theme.rs`, `quick.rs`).
 - Built-in settings for the page are in `plugin-api/src/catalog.rs`; a test compares them with the plugin's own.
   `Plugin::configure` gets each change of the file, and only `CustomRPC` uses it.
-- Plugin switches, `debug`, `quick_css` and the settings of `CustomRPC` apply live. Other theme settings and PhoenixAccess need a Phoenix restart.
+- Plugin switches, `debug`, `banner`, `css`, `quick_css` and the settings of `CustomRPC` apply live. Other theme settings and PhoenixAccess need a Phoenix restart.
 - The page edits it with `toml_edit`, so the user's comments and layout survive.
 
 ## Read when relevant

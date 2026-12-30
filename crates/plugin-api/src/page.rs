@@ -11,9 +11,9 @@ use crate::Value;
 use crate::setting::Setting;
 
 /// [`PageState`] as JSON, written by the launcher.
-pub const STATE_FILE: &str = "page-state.json";
+pub const STATE_FILE: &str = r"state\page-state.json";
 /// Lines with an [`Action`] each, added by the page and taken by the launcher.
-pub const REQUESTS_FILE: &str = "page-requests.txt";
+pub const REQUESTS_FILE: &str = r"state\page-requests.txt";
 /// The table with the user's own plugins in `config.toml`.
 pub const USER_PLUGINS: &str = "user-plugins";
 /// The table with pawcord's own options in `config.toml`.
@@ -29,6 +29,8 @@ pub struct PageState {
     pub broken: Vec<BrokenPlugin>,
     /// Links to those of CustomRPC, see [`crate::Plugin::pictures`].
     pub pictures: [Option<String>; 2],
+    /// The link to the user's picture for the head of the page, which only the proxy answers.
+    pub banner: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +84,7 @@ pub enum Action {
     ResumeNormal,
     /// Restarts Phoenix in Safe Mode.
     SafeMode,
+    OpenThemes,
     /// Opens the user's own colours, see [`crate::css`].
     OpenQuickCss,
     /// Has the plugin MessageLogger forget everything, see [`crate::Plugin::clear`].
@@ -91,7 +94,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [(Self, &'static str); 11] = [
+    pub const ALL: [(Self, &'static str); 12] = [
         (Self::Restart, "restart"),
         (Self::OpenConfig, "open-config"),
         (Self::OpenPlugins, "open-plugins"),
@@ -100,6 +103,7 @@ impl Action {
         (Self::ResetConfig, "reset-config"),
         (Self::ResumeNormal, "resume-normal"),
         (Self::SafeMode, "safe-mode"),
+        (Self::OpenThemes, "open-themes"),
         (Self::OpenQuickCss, "open-quick-css"),
         (Self::ClearMessages, "clear-messages"),
         (Self::ReloadPlugins, "reload-plugins"),
@@ -162,7 +166,7 @@ mod tests {
     #[test]
     fn requests_are_taken_once_and_only_known_ones() {
         let folder = std::env::temp_dir().join(format!("pawcord-requests-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        crate::folders::make(&folder).unwrap();
         assert_eq!(Action::take(&folder), []);
         for (action, _) in Action::ALL {
             action.request(&folder).unwrap();
